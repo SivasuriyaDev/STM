@@ -1,0 +1,6 @@
+{
+  "name": "SecureStream OTT - Hardened Media Scraper & Player",
+  "description": "Enterprise-hardened OTT media streaming player and website scraper with SSRF protection, DNS rebinding defenses, GitHub configuration sandboxing, automated media categorization, and VPN tunnel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

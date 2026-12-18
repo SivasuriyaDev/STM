@@ -1,0 +1,172 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: "Optional HTTPS backend API URL (e.g. https://your-backend.example.com)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: Build Android APK (Debug & Optional Release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --no-audit --no-fund --legacy-peer-deps
+          fi
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Run TypeScript check
+        run: npm run lint
+
+      - name: Build web bundle
+        env:
+          VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.API_BASE_URL || '' }}
+        run: npm run build
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Generate and sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          chmod +x android/gradlew
+
+      - name: Ensure Android SDK platform & licenses are ready
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          COMPILE_SDK=$(grep -Eo 'compileSdkVersion\s*=\s*[0-9]+' android/variables.gradle | grep -Eo '[0-9]+' | head -n1 || echo "35")
+          echo "Detected compileSdkVersion=${COMPILE_SDK}"
+          sdkmanager "platforms;android-${COMPILE_SDK}" "build-tools;${COMPILE_SDK}.0.0" || true
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Collect Debug APK
+        run: |
+          mkdir -p apk-output
+          APK_PATH=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n1)
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: Debug APK not found after Gradle build."
+            exit 1
+          fi
+          cp "$APK_PATH" apk-output/securestream-debug.apk
+          ls -lh apk-output/securestream-debug.apk
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: securestream-android-debug-apk
+          path: apk-output/securestream-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Check release signing secrets
+        id: signing_check
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Signed Release APK (optional)
+        if: steps.signing_check.outputs.enabled == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+          cd android
+          ./gradlew assembleRelease --no-daemon --stacktrace \
+            -Pandroid.injected.signing.store.file="${RUNNER_TEMP}/release.keystore" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASS"
+          cd ..
+          REL_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n1)
+          if [ -n "$REL_APK" ]; then
+            cp "$REL_APK" apk-output/securestream-release.apk
+          fi
+
+      - name: Cleanup release keystore
+        if: always() && steps.signing_check.outputs.enabled == 'true'
+        run: rm -f "${RUNNER_TEMP}/release.keystore"
+
+      - name: Upload Signed Release APK artifact
+        if: steps.signing_check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: securestream-android-release-apk
+          path: apk-output/securestream-release.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### Android APK Build Complete"
+            echo "- **Debug APK:** \`securestream-android-debug-apk\` (ready to install on Android)"
+            if [ "${{ steps.signing_check.outputs.enabled }}" = "true" ]; then
+              echo "- **Release APK:** \`securestream-android-release-apk\` (signed)"
+            else
+              echo "- **Release APK:** Skipped (configure \`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, and \`ANDROID_KEY_PASSWORD\` secrets to enable signed release builds)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

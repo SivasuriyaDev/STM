@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MAX_SAVED_SOURCES,
+  normalizeSourceUrl,
+  deriveSourceLabel,
+  canAddSource,
+  createSavedSource,
+  filterVideoOnlyItems,
+  dedupeVideoItems,
+  planCategoryUrlsToAutoLoad,
+  buildCategoryShelves,
+  groupShelvesBySource,
+} from '../utils/sourceManager.ts';
+import { MediaItem, SiteCategory } from '../types/index.ts';
+
+function makeVideo(overrides: Partial<MediaItem>): MediaItem {
+  return {
+    id: overrides.id || 'v1',
+    title: overrides.title || 'Sample Video',
+    description: overrides.description || 'Desc',
+    sourceUrl: overrides.sourceUrl || 'https://example.org/',
+    streamUrl: overrides.streamUrl || 'https://cdn.example.org/video.mp4',
+    mediaType: overrides.mediaType || 'video',
+    format: overrides.format || 'mp4',
+    duration: overrides.duration ?? 120,
+    durationFormatted: overrides.durationFormatted || '2:00',
+    thumbnail: overrides.thumbnail || '',
+    category: overrides.category || 'Movies & Features',
+    tags: overrides.tags || [],
+    extractedAt: new Date().toISOString(),
+    verifiedSafe: true,
+    securityChecks: {
+      ssrfClean: true,
+      noXss: true,
+      validProtocol: true,
+      mimeVerified: true,
+    },
+    ...overrides,
+  };
+}
+
+test('normalizeSourceUrl accepts public domains, blocks unsafe schemes and private hosts', () => {
+  const ok = normalizeSourceUrl('peach.blender.org');
+  assert.equal(ok.valid, true);
+  if (ok.valid) {
+    assert.equal(ok.url, 'https://peach.blender.org/');
+    assert.equal(ok.hostname, 'peach.blender.org');
+  }
+
+  assert.equal(normalizeSourceUrl('javascript:alert(1)').valid, false);
+  assert.equal(normalizeSourceUrl('http://localhost:3000').valid, false);
+  assert.equal(normalizeSourceUrl('http://192.168.1.1/').valid, false);
+  assert.equal(normalizeSourceUrl('https://user:pass@example.org/').valid, false);
+  assert.equal(normalizeSourceUrl('').valid, false);
+});
+
+test('canAddSource enforces 3-website limit and blocks duplicate hosts', () => {
+  assert.equal(MAX_SAVED_SOURCES, 3);
+  const s1 = createSavedSource('https://site1.org/', 'site1.org');
+  const s2 = createSavedSource('https://site2.org/', 'site2.org');
+  const s3 = createSavedSource('https://site3.org/', 'site3.org');
+
+  assert.equal(canAddSource([s1], 'https://www.site1.org/', 'site1.org').allowed, false);
+  assert.equal(canAddSource([s1, s2], 'https://site3.org/', 'site3.org').allowed, true);
+  assert.equal(canAddSource([s1, s2, s3], 'https://site4.org/', 'site4.org').allowed, false);
+  assert.equal(deriveSourceLabel('peach.blender.org'), 'Peach');
+  assert.equal(deriveSourceLabel('peach.blender.org', 'Blender Hub'), 'Blender Hub');
+});
+
+test('filterVideoOnlyItems and dedupeVideoItems keep only videos and prefer resolved direct streams over catalog cards', () => {
+  const audio = makeVideo({ id: 'a1', mediaType: 'audio', streamUrl: 'https://cdn.example.org/song.mp3' });
+  const catalog = makeVideo({
+    id: 'c1',
+    streamUrl: 'https://example.org/watch/film',
+    sourceKind: 'catalog',
+    thumbnail: 'https://cdn.example.org/poster.jpg',
+    siteCategory: 'Action',
+    sourceId: 'src-1',
+  });
+  const direct = makeVideo({
+    id: 'd1',
+    streamUrl: 'https://example.org/watch/film',
+    sourceKind: 'stream',
+    format: 'mp4',
+  });
+
+  const onlyVids = filterVideoOnlyItems([audio, catalog]);
+  assert.equal(onlyVids.length, 1);
+  assert.equal(onlyVids[0].id, 'c1');
+
+  const merged = dedupeVideoItems([catalog, audio], [direct]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].sourceKind, 'stream');
+  assert.equal(merged[0].thumbnail, 'https://cdn.example.org/poster.jpg');
+  assert.equal(merged[0].siteCategory, 'Action');
+  assert.equal(merged[0].sourceId, 'src-1');
+});
+
+test('planCategoryUrlsToAutoLoad skips already visited and section-only categories', () => {
+  const cats: SiteCategory[] = [
+    { id: '1', name: 'Production', slug: 'production', url: 'https://site.org/category/production/', itemCount: 5, source: 'url' },
+    { id: '2', name: 'Events', slug: 'events', url: 'https://site.org/category/events/', itemCount: 0, source: 'url' },
+    { id: '3', name: 'Trending', slug: 'trending', url: 'https://site.org/', itemCount: 2, source: 'section' },
+    { id: '4', name: 'Gallery', slug: 'gallery', url: 'https://site.org/category/gallery/', itemCount: 0, source: 'nav' },
+  ];
+  const planned = planCategoryUrlsToAutoLoad(cats, ['https://www.site.org/category/production']);
+  assert.deepEqual(
+    planned.map((c) => c.name),
+    ['Events', 'Gallery']
+  );
+});
+
+test('buildCategoryShelves keeps same-named categories strictly separate per saved website and groupShelvesBySource organizes by site', () => {
+  const s1 = { ...createSavedSource('https://a.org/', 'a.org', 'Site A'), id: 's1' };
+  const s2 = { ...createSavedSource('https://b.org/', 'b.org', 'Site B'), id: 's2' };
+  const cats: SiteCategory[] = [
+    { id: 'c1', name: 'Production', slug: 'production', url: 'https://a.org/category/production/', itemCount: 1, source: 'url', sourceId: 's1', sourceName: 'Site A' },
+    { id: 'c2', name: 'Production', slug: 'production', url: 'https://b.org/category/production/', itemCount: 1, source: 'url', sourceId: 's2', sourceName: 'Site B' },
+  ];
+  const items: MediaItem[] = [
+    makeVideo({ id: '1', title: 'Alpha Reel', streamUrl: 'https://a.org/1.mp4', previewVideoUrl: 'https://a.org/1-preview.mp4', siteCategory: 'Production', sourceId: 's1', sourceName: 'Site A' }),
+    makeVideo({ id: '2', title: 'Beta Clip', streamUrl: 'https://b.org/2.mp4', siteCategory: 'Production', sourceId: 's2', sourceName: 'Site B' }),
+    makeVideo({ id: '3', title: 'Gamma Song', mediaType: 'audio', streamUrl: 'https://b.org/3.mp3', sourceId: 's2' }),
+    makeVideo({ id: '4', title: 'Delta Doc', streamUrl: 'https://b.org/4.mp4', siteCategory: 'Documentaries', sourceId: 's2', sourceName: 'Site B' }),
+  ];
+
+  const allShelves = buildCategoryShelves(cats, items, 'all');
+  assert.equal(allShelves.length, 3);
+  const s1Prod = allShelves.find((s) => s.key === 's1::production');
+  const s2Prod = allShelves.find((s) => s.key === 's2::production');
+  assert.ok(s1Prod);
+  assert.ok(s2Prod);
+  assert.equal(s1Prod.items.length, 1);
+  assert.equal(s1Prod.items[0].title, 'Alpha Reel');
+  assert.equal(s2Prod.items.length, 1);
+  assert.equal(s2Prod.items[0].title, 'Beta Clip');
+
+  const groups = groupShelvesBySource([s1, s2], allShelves);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].sourceName, 'Site A');
+  assert.equal(groups[0].categoryCount, 1);
+  assert.equal(groups[0].videoCount, 1);
+  assert.equal(groups[1].sourceName, 'Site B');
+  assert.equal(groups[1].categoryCount, 2);
+  assert.equal(groups[1].videoCount, 2);
+
+  const onlySite2 = buildCategoryShelves(cats, items, 's2');
+  assert.equal(onlySite2.reduce((acc, s) => acc + s.items.length, 0), 2);
+  assert.ok(onlySite2.every((s) => s.sourceId === 's2'));
+});
+
+test('dedupeVideoItems preserves previewVideoUrl when enriching an existing item', () => {
+  const base = makeVideo({ id: 'v1', streamUrl: 'https://a.org/watch/1', sourceKind: 'catalog' });
+  const enriched = makeVideo({
+    id: 'v2',
+    streamUrl: 'https://a.org/watch/1',
+    sourceKind: 'catalog',
+    previewVideoUrl: 'https://cdn.a.org/previews/1.mp4',
+  });
+  const merged = dedupeVideoItems([base], [enriched]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].previewVideoUrl, 'https://cdn.a.org/previews/1.mp4');
+});
+

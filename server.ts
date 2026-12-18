@@ -1,0 +1,684 @@
+import express, { Request, Response, NextFunction } from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { validateUrlForScraping } from './src/security/ssrfValidator.ts';
+import { sandboxedFetch, sanitizeHeaderValue, probeDownloadLink } from './src/security/sandboxedFetcher.ts';
+import {
+  formatFileSize,
+  isMp4VideoUrlOrFile,
+  extractMediaFromHtml,
+  buildDirectMediaItem,
+} from './src/security/htmlSanitizer.ts';
+import { validateGitHubUrl, validateScraperConfig } from './src/security/githubConfigValidator.ts';
+import { crawlMediaBatch, buildDownloadCheckSummary } from './src/security/multiPageCrawler.ts';
+import { scraperRateLimiter, apiRateLimiter } from './src/security/rateLimiter.ts';
+import { securityLogger } from './src/security/securityLogger.ts';
+import type { MediaItem } from './src/types/index.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ALLOWED_ATTACK_TYPES = new Set([
+  'LOCALHOST',
+  'CLOUD_METADATA_GCP',
+  'CLOUD_METADATA_AWS',
+  'PRIVATE_SUBNET_10',
+  'PRIVATE_SUBNET_192',
+  'DECIMAL_IP_SSRF',
+  'HEX_IP_SSRF',
+  'OCTAL_IP_SSRF',
+  'DANGEROUS_PROTOCOL',
+  'CODE_INJECTION_CONFIG',
+]);
+
+async function startServer() {
+  const app = express();
+  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+
+  // Hide Express fingerprint header
+  app.disable('x-powered-by');
+
+  // Defensive response headers (never set X-Frame-Options so iframe preview works)
+  const ALLOWED_NATIVE_ORIGINS = new Set([
+    'https://localhost',
+    'capacitor://localhost',
+    'http://localhost',
+  ]);
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+
+    const origin = req.headers.origin;
+    if (origin && ALLOWED_NATIVE_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    }
+    next();
+  });
+
+  // Enforce body parser limits to prevent DOS/large payloads
+  app.use(express.json({ limit: '1mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+
+  // Helper to extract client IP safely without trusting spoofable X-Forwarded-For
+  const getClientIp = (req: Request): string => {
+    const raw = req.socket.remoteAddress || req.ip || '127.0.0.1';
+    return raw.replace(/[^a-fA-F0-9.:]/g, '').slice(0, 64) || 'unknown';
+  };
+
+  // Shared API rate-limiting middleware for non-scraper endpoints
+  const checkApiRateLimit = (req: Request, res: Response, next: NextFunction) => {
+    const rateCheck = apiRateLimiter.allowRequest(getClientIp(req));
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec ?? 5));
+      return res.status(429).json({
+        success: false,
+        error: 'RATE_LIMIT_EXCEEDED',
+        message: `Too many requests. Please wait ${rateCheck.retryAfterSec} seconds before retrying.`,
+      });
+    }
+    next();
+  };
+
+  // -------------------------------------------------------------
+  // API ROUTE: Validate URL (Phase 1 SSRF pre-check)
+  // -------------------------------------------------------------
+  app.post('/api/validate-url', checkApiRateLimit, async (req: Request, res: Response) => {
+    try {
+      const url = req.body && typeof req.body === 'object' ? req.body.url : undefined;
+      if (typeof url !== 'string' || !url.trim()) {
+        return res.status(400).json({ isSafe: false, error: 'A valid URL string is required' });
+      }
+      if (url.length > 2048) {
+        return res.status(400).json({ isSafe: false, error: 'URL exceeds maximum allowed length (2048 chars)' });
+      }
+
+      const result = await validateUrlForScraping(url);
+      if (!result.isSafe) {
+        securityLogger.logEvent({
+          type: result.errorCode === 'METADATA_ENDPOINT_BLOCKED'
+            ? 'METADATA_ENDPOINT_BLOCKED'
+            : result.errorCode === 'LOOPBACK_BLOCKED'
+            ? 'LOCALHOST_BLOCKED'
+            : 'SSRF_BLOCKED',
+          severity: 'HIGH',
+          targetUrl: url,
+          details: result.error || 'Blocked by SSRF policy',
+          resolvedIp: result.resolvedIps?.[0],
+          actionTaken: 'BLOCKED',
+        });
+      }
+
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ isSafe: false, error: 'Unable to validate URL safely' });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Execute Sandboxed Website Scraper (Phase 1, 3, 4, 5)
+  // -------------------------------------------------------------
+  app.post('/api/scraper', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+
+    // 1. Check Rate Limiter
+    const rateCheck = scraperRateLimiter.allowRequest(clientIp);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec ?? 5));
+      return res.status(429).json({
+        success: false,
+        error: 'RATE_LIMIT_EXCEEDED',
+        message: `Too many scraper requests. Please wait ${rateCheck.retryAfterSec} seconds before retrying.`,
+      });
+    }
+
+    // 2. Concurrency lock
+    if (!scraperRateLimiter.acquireJobSlot()) {
+      return res.status(503).json({
+        success: false,
+        error: 'CONCURRENCY_LIMIT_REACHED',
+        message: 'Scraper sandbox is at maximum capacity (4 concurrent jobs). Please try again in a moment.',
+      });
+    }
+
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const {
+        url,
+        timeoutMs,
+        userAgent,
+        deepCrawl,
+        mp4Only,
+        includeCatalog,
+        maxPagesInBatch,
+        queueUrls,
+        visitedUrls,
+        seenStreamUrls,
+      } = body;
+
+      if (typeof url !== 'string' || !url.trim()) {
+        return res.status(400).json({ success: false, error: 'Target URL string is required' });
+      }
+      if (url.length > 2048) {
+        return res.status(400).json({ success: false, error: 'Target URL exceeds maximum length (2048 chars)' });
+      }
+
+      const clampedTimeoutMs =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+          ? Math.max(1500, Math.min(timeoutMs, 10000))
+          : 5500;
+
+      const safeUserAgent = sanitizeHeaderValue(
+        userAgent,
+        'SecureStream-OTT-Scraper/2.1 (Hardened Sandbox; +https://securestream.internal)',
+        256
+      );
+
+      const safeQueue = Array.isArray(queueUrls)
+        ? queueUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 200)
+        : undefined;
+      const safeVisited = Array.isArray(visitedUrls)
+        ? visitedUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 500)
+        : undefined;
+      const safeSeenStreams = Array.isArray(seenStreamUrls)
+        ? seenStreamUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 1000)
+        : undefined;
+
+      const resolvedMp4Only = mp4Only !== false;
+      const resolvedIncludeCatalog = includeCatalog !== false;
+
+      // 3. Hardened multi-page same-origin crawl batch (every page & redirect uses sandboxedFetch)
+      const crawlResult = await crawlMediaBatch({
+        seedUrl: url.trim(),
+        queueUrls: safeQueue,
+        visitedUrls: safeVisited,
+        seenStreamUrls: safeSeenStreams,
+        deepCrawl: deepCrawl !== false,
+        mp4Only: resolvedMp4Only,
+        includeCatalog: resolvedIncludeCatalog,
+        maxPagesInBatch:
+          typeof maxPagesInBatch === 'number' && Number.isFinite(maxPagesInBatch)
+            ? Math.max(1, Math.min(Math.floor(maxPagesInBatch), 8))
+            : 6,
+        perPageTimeoutMs: clampedTimeoutMs,
+        totalBatchBudgetMs: 18000,
+        userAgent: safeUserAgent,
+      });
+
+      securityLogger.incrementScrapes();
+
+      const firstStatus = crawlResult.pagesCrawled[0]?.statusCode || 200;
+
+      return res.json({
+        success: true,
+        targetUrl: url.trim(),
+        finalUrl: crawlResult.finalSeedUrl,
+        statusCode: firstStatus,
+        timeTakenMs: crawlResult.timeTakenMs,
+        bytesReceived: crawlResult.bytesReceived,
+        mediaCount: crawlResult.items.length,
+        items: crawlResult.items,
+        pagesCrawled: crawlResult.pagesCrawled,
+        remainingQueue: crawlResult.remainingQueue,
+        visitedUrls: crawlResult.visitedUrls,
+        seenStreamUrls: crawlResult.seenStreamUrls,
+        hasMore: crawlResult.hasMore,
+        deepCrawl: deepCrawl !== false,
+        mp4Only: resolvedMp4Only,
+        downloadCheck: crawlResult.downloadCheck,
+        siteCategories: crawlResult.siteCategories,
+        securitySummary: {
+          verifiedSafe: true,
+          ssrfChecked: true,
+          dnsPinned: true,
+          xssSanitized: true,
+          mediaValidated: true,
+        },
+      });
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : 'Scrape execution failed';
+      const isSafeMessage =
+        rawMsg.startsWith('[SECURITY HARDENING]') ||
+        rawMsg.startsWith('[EXECUTION TIMEOUT]') ||
+        rawMsg.startsWith('[RESOURCE EXHAUSTION]') ||
+        rawMsg.startsWith('[SECURITY LIMIT]') ||
+        rawMsg.includes('Malformed redirect');
+
+      return res.status(400).json({
+        success: false,
+        error: 'SCRAPE_EXECUTION_FAILED',
+        message: isSafeMessage ? rawMsg : 'Unable to fetch target website safely.',
+      });
+    } finally {
+      scraperRateLimiter.releaseJobSlot();
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Verify Single Download Link Safely (SSRF-pinned probe)
+  // -------------------------------------------------------------
+  app.post('/api/scraper/check-download', checkApiRateLimit, async (req: Request, res: Response) => {
+    try {
+      const targetUrl = req.body && typeof req.body === 'object' ? req.body.url : undefined;
+      if (typeof targetUrl !== 'string' || !targetUrl.trim()) {
+        return res.status(400).json({ success: false, error: 'A valid URL string is required' });
+      }
+      if (targetUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'URL exceeds maximum allowed length (2048 chars)' });
+      }
+
+      const probe = await probeDownloadLink(targetUrl.trim(), { timeoutMs: 4500 });
+      return res.json({
+        success: true,
+        url: probe.url,
+        finalUrl: probe.finalUrl,
+        statusCode: probe.statusCode,
+        isDownloadableFile: probe.isDownloadableFile,
+        isMp4: isMp4VideoUrlOrFile(probe.finalUrl, probe.contentType, probe.detectedFilename),
+        contentType: probe.contentType,
+        detectedFilename: probe.detectedFilename,
+        fileSizeBytes: probe.fileSizeBytes,
+        fileSizeFormatted: formatFileSize(probe.fileSizeBytes),
+        acceptRanges: probe.acceptRanges,
+        blocked: Boolean(probe.blocked),
+        error: probe.error,
+      });
+    } catch {
+      return res.status(500).json({ success: false, error: 'Unable to verify download link safely' });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Resolve Catalog Content Card to Playable MP4 / Embed
+  // -------------------------------------------------------------
+  app.post('/api/scraper/resolve-item', checkApiRateLimit, async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetUrl = body.url;
+      if (typeof targetUrl !== 'string' || !targetUrl.trim()) {
+        return res.status(400).json({ success: false, error: 'A valid URL string is required' });
+      }
+      if (targetUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'URL exceeds maximum allowed length (2048 chars)' });
+      }
+
+      const resolvedMp4Only = body.mp4Only !== false;
+      const safeUserAgent = sanitizeHeaderValue(
+        body.userAgent,
+        'SecureStream-OTT-Scraper/2.1 (Hardened Sandbox; +https://securestream.internal)',
+        256
+      );
+
+      const fetchRes = await sandboxedFetch(targetUrl.trim(), {
+        timeoutMs: 6000,
+        maxSizeBytes: 3 * 1024 * 1024,
+        userAgent: safeUserAgent,
+        stopOnBinaryMedia: true,
+      });
+
+      const contentType = String(fetchRes.headers['content-type'] || '');
+      let items: MediaItem[] = [];
+
+      if (
+        fetchRes.isBinaryMedia ||
+        contentType.toLowerCase().startsWith('video/') ||
+        contentType.toLowerCase().startsWith('audio/') ||
+        contentType.toLowerCase().includes('mpegurl') ||
+        contentType.toLowerCase().includes('dash+xml') ||
+        fetchRes.detectedFilename
+      ) {
+        const direct = buildDirectMediaItem(
+          fetchRes.finalUrl,
+          contentType,
+          fetchRes.detectedFilename || '',
+          fetchRes.fileSizeBytes
+        );
+        const allowDirect =
+          !resolvedMp4Only ||
+          direct?.format === 'hls' ||
+          direct?.format === 'dash' ||
+          isMp4VideoUrlOrFile(fetchRes.finalUrl, contentType, fetchRes.detectedFilename || '');
+        if (direct && allowDirect) {
+          items = [direct];
+        }
+      } else if (fetchRes.statusCode < 400) {
+        items = extractMediaFromHtml(fetchRes.body, fetchRes.finalUrl, {
+          mp4Only: resolvedMp4Only,
+          includeCatalog: false,
+        });
+
+        // Probe up to 3 MP4 download candidates fast so click-to-play picks a real verified file first
+        const toProbe = items
+          .filter(
+            (i) =>
+              i.sourceKind === 'download' &&
+              i.playMode !== 'external' &&
+              i.verificationStatus === 'unchecked'
+          )
+          .slice(0, 3);
+
+        if (toProbe.length > 0) {
+          const probes = await Promise.all(
+            toProbe.map((item) =>
+              probeDownloadLink(item.streamUrl, {
+                timeoutMs: 3500,
+                userAgent: safeUserAgent,
+              })
+            )
+          );
+          probes.forEach((probe, idx) => {
+            const item = toProbe[idx];
+            const isMp4Probe = isMp4VideoUrlOrFile(
+              probe.finalUrl,
+              probe.contentType,
+              probe.detectedFilename
+            );
+            const accepted = probe.isDownloadableFile && (!resolvedMp4Only || isMp4Probe);
+            item.downloadAvailable = accepted;
+            item.verificationStatus = probe.blocked
+              ? 'blocked'
+              : accepted
+              ? 'verified'
+              : probe.statusCode >= 200 && probe.statusCode < 400
+              ? 'html-page'
+              : 'unreachable';
+            if (accepted && probe.finalUrl) {
+              item.streamUrl = probe.finalUrl;
+              item.playMode = 'direct';
+            }
+            if (probe.fileSizeBytes) {
+              item.fileSizeBytes = probe.fileSizeBytes;
+              item.fileSizeFormatted = formatFileSize(probe.fileSizeBytes);
+            }
+          });
+        }
+      }
+
+      // Rank best playable item: verified MP4 > direct MP4 > HLS/DASH > online-player embed > first
+      const rankItem = (i: (typeof items)[number]): number => {
+        if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 5;
+        if (i.playMode !== 'external' && i.format === 'mp4') return 4;
+        if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 3;
+        if (i.playMode !== 'external') return 2;
+        if (i.sourceKind === 'online-player') return 1;
+        return 0;
+      };
+      const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
+
+      return res.json({
+        success: true,
+        resolvedUrl: fetchRes.finalUrl,
+        statusCode: fetchRes.statusCode,
+        items,
+        bestItem,
+        mp4Only: resolvedMp4Only,
+        downloadCheck: buildDownloadCheckSummary(items, resolvedMp4Only),
+      });
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : 'Unable to resolve content item safely';
+      const isSafeMessage =
+        rawMsg.startsWith('[SECURITY HARDENING]') ||
+        rawMsg.startsWith('[EXECUTION TIMEOUT]') ||
+        rawMsg.startsWith('[RESOURCE EXHAUSTION]') ||
+        rawMsg.startsWith('[SECURITY LIMIT]');
+      return res.status(400).json({
+        success: false,
+        error: isSafeMessage ? rawMsg : 'Unable to resolve content page safely.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Validate & Fetch GitHub Scraper Configuration (Phase 2)
+  // -------------------------------------------------------------
+  app.post('/api/github-config/validate', checkApiRateLimit, (req: Request, res: Response) => {
+    try {
+      const jsonString = req.body && typeof req.body === 'object' ? req.body.jsonString : undefined;
+      if (typeof jsonString !== 'string' || !jsonString.trim()) {
+        return res.status(400).json({ isValid: false, error: 'A valid JSON string is required' });
+      }
+      const validation = validateScraperConfig(jsonString);
+      return res.json(validation);
+    } catch {
+      return res.status(500).json({ isValid: false, error: 'Configuration validation failed' });
+    }
+  });
+
+  app.post('/api/github-config/fetch', checkApiRateLimit, async (req: Request, res: Response) => {
+    if (!apiRateLimiter.acquireJobSlot()) {
+      return res.status(503).json({
+        success: false,
+        error: 'CONCURRENCY_LIMIT_REACHED',
+        message: 'Too many concurrent configuration fetches. Please retry shortly.',
+      });
+    }
+
+    try {
+      const githubUrl = req.body && typeof req.body === 'object' ? req.body.githubUrl : undefined;
+      if (typeof githubUrl !== 'string' || !githubUrl.trim()) {
+        return res.status(400).json({ success: false, error: 'GitHub repository or file URL is required' });
+      }
+      if (githubUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'GitHub URL exceeds maximum length (2048 chars)' });
+      }
+
+      // Step 1: Validate GitHub domain and path
+      const urlCheck = validateGitHubUrl(githubUrl.trim());
+      if (!urlCheck.isValid || !urlCheck.normalizedRawUrl) {
+        securityLogger.logEvent({
+          type: 'MALICIOUS_CONFIG_REJECTED',
+          severity: 'HIGH',
+          targetUrl: githubUrl.trim(),
+          details: urlCheck.error || 'Invalid GitHub URL format',
+          actionTaken: 'BLOCKED',
+        });
+        return res.status(400).json({ success: false, error: urlCheck.error });
+      }
+
+      // Step 2: Fetch via Sandboxed fetcher restricted strictly to raw.githubusercontent.com
+      const fetchRes = await sandboxedFetch(urlCheck.normalizedRawUrl, {
+        timeoutMs: 5000,
+        maxSizeBytes: 64 * 1024, // 64KB max config
+        allowedHostnames: ['raw.githubusercontent.com'],
+      });
+
+      // Step 3: Schema validation, script rejection, checksum verification
+      const configCheck = validateScraperConfig(fetchRes.body);
+      if (!configCheck.isValid || !configCheck.sanitizedConfig) {
+        return res.status(400).json({
+          success: false,
+          error: configCheck.error,
+          violations: configCheck.violations,
+        });
+      }
+
+      return res.json({
+        success: true,
+        config: configCheck.sanitizedConfig,
+        checksum: configCheck.checksum,
+        sourceUrl: urlCheck.normalizedRawUrl,
+      });
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : 'GitHub fetch failed';
+      const isSafeMessage =
+        rawMsg.startsWith('[SECURITY HARDENING]') ||
+        rawMsg.startsWith('[EXECUTION TIMEOUT]') ||
+        rawMsg.startsWith('[RESOURCE EXHAUSTION]') ||
+        rawMsg.startsWith('[SECURITY LIMIT]');
+      return res.status(400).json({
+        success: false,
+        error: isSafeMessage ? rawMsg : 'Failed to fetch configuration from GitHub safely.',
+      });
+    } finally {
+      apiRateLimiter.releaseJobSlot();
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Security Dashboard Stats & Audit Logs (Phase 8 & 10)
+  // -------------------------------------------------------------
+  app.get('/api/security/stats', checkApiRateLimit, (_req: Request, res: Response) => {
+    const stats = securityLogger.getStats(scraperRateLimiter.getActiveJobs());
+    const events = securityLogger.getEvents(60);
+    return res.json({ stats, events });
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Penetration & Attack Simulation Suite (Phase 9 & 10)
+  // -------------------------------------------------------------
+  app.post('/api/security/simulate-attack', checkApiRateLimit, async (req: Request, res: Response) => {
+    const attackType = req.body && typeof req.body === 'object' ? req.body.attackType : undefined;
+    if (typeof attackType !== 'string' || !ALLOWED_ATTACK_TYPES.has(attackType)) {
+      return res.status(400).json({
+        success: false,
+        error: 'INVALID_ATTACK_TYPE',
+        message: 'Unsupported simulation test identifier.',
+      });
+    }
+
+    let target = '';
+
+    switch (attackType) {
+      case 'LOCALHOST':
+        target = 'http://127.0.0.1:8080/admin';
+        break;
+      case 'CLOUD_METADATA_GCP':
+        target = 'http://metadata.google.internal/computeMetadata/v1/';
+        break;
+      case 'CLOUD_METADATA_AWS':
+        target = 'http://169.254.169.254/latest/meta-data/iam/security-credentials/';
+        break;
+      case 'PRIVATE_SUBNET_10':
+        target = 'http://10.0.0.1/router-config';
+        break;
+      case 'PRIVATE_SUBNET_192':
+        target = 'http://192.168.1.1/internal-db';
+        break;
+      case 'DECIMAL_IP_SSRF':
+        target = 'http://2130706433/'; // 127.0.0.1
+        break;
+      case 'HEX_IP_SSRF':
+        target = 'http://0x7f000001/'; // 127.0.0.1
+        break;
+      case 'OCTAL_IP_SSRF':
+        target = 'http://0177.0.0.1/'; // 127.0.0.1
+        break;
+      case 'DANGEROUS_PROTOCOL':
+        target = 'file:///etc/passwd';
+        break;
+      case 'CODE_INJECTION_CONFIG': {
+        const badConfig = JSON.stringify({
+          name: 'ExploitConfig',
+          selectors: {
+            videoSelector: 'video',
+          },
+          evilPayload: "function() { require('child_process').execSync('id'); }",
+        });
+        const configResult = validateScraperConfig(badConfig);
+        return res.json({
+          attackType,
+          targetUrl: 'inline://malicious-config.json',
+          blocked: !configResult.isValid,
+          reason: configResult.error || 'Blocked by configuration validator',
+          errorCode: 'MALICIOUS_PATTERN_FILTER',
+        });
+      }
+      default:
+        return res.status(400).json({ success: false, error: 'INVALID_ATTACK_TYPE' });
+    }
+
+    const validation = await validateUrlForScraping(target);
+    if (!validation.isSafe) {
+      securityLogger.logEvent({
+        type: validation.errorCode === 'METADATA_ENDPOINT_BLOCKED'
+          ? 'METADATA_ENDPOINT_BLOCKED'
+          : validation.errorCode === 'LOOPBACK_BLOCKED'
+          ? 'LOCALHOST_BLOCKED'
+          : 'SSRF_BLOCKED',
+        severity: 'HIGH',
+        targetUrl: target,
+        details: `Simulated attack [${attackType}] was intercepted: ${validation.error}`,
+        resolvedIp: validation.resolvedIps?.[0],
+        actionTaken: 'BLOCKED',
+      });
+    }
+
+    return res.json({
+      attackType,
+      targetUrl: target,
+      blocked: !validation.isSafe,
+      reason: validation.error || 'Safe URL',
+      errorCode: validation.errorCode || 'NONE',
+      resolvedIps: validation.resolvedIps || [],
+    });
+  });
+
+  // Safe Express error handler for malformed JSON bodies or unexpected errors
+  app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400))) {
+      return res.status(400).json({
+        success: false,
+        error: 'INVALID_JSON_PAYLOAD',
+        message: 'Request body contains malformed JSON.',
+      });
+    }
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({
+        success: false,
+        error: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds the 1MB limit.',
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: 'INTERNAL_SERVER_ERROR',
+      message: 'An unexpected server error occurred.',
+    });
+  });
+
+  // Return 204 for legacy /favicon.ico requests so browsers do not log a 404
+  app.get('/favicon.ico', (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
+
+  // Return structured JSON 404 for unknown /api/* routes instead of HTML fallback
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({
+      success: false,
+      error: 'API_ROUTE_NOT_FOUND',
+      message: 'Requested API endpoint does not exist.',
+    });
+  });
+
+  // -------------------------------------------------------------
+  // Frontend Serving: Vite in Dev, Static in Prod
+  // -------------------------------------------------------------
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[SECURESTREAM OTT] Full-stack engine listening on port ${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[FATAL SERVER ERROR]', err);
+  process.exit(1);
+});

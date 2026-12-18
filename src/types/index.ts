@@ -1,0 +1,182 @@
+export type MediaCategory =
+  | 'Movies & Features'
+  | 'Music & Audio'
+  | 'Action & Sci-Fi'
+  | 'Trailers & Teasers'
+  | 'Documentaries & Tech'
+  | 'Shorts & Clips';
+
+export interface MediaItem {
+  id: string;
+  title: string;
+  description?: string;
+  sourceUrl: string;
+  streamUrl: string;
+  mediaType: 'video' | 'audio';
+  format: string; // e.g. 'mp4', 'webm', 'mp3', 'hls'
+  resolution?: string; // e.g. '1080p', '4K', '720p'
+  duration: number; // in seconds
+  durationFormatted: string; // e.g. '10:45'
+  thumbnail: string;
+  backdrop?: string;
+  previewVideoUrl?: string;
+  artistOrCreator?: string;
+  category: MediaCategory;
+  tags: string[];
+  extractedAt: string;
+  verifiedSafe: boolean;
+  fileSizeBytes?: number;
+  fileSizeFormatted?: string;
+  sourceKind?: 'stream' | 'download' | 'jsonld' | 'script' | 'online-player' | 'catalog';
+  playMode?: 'direct' | 'external';
+  downloadAvailable?: boolean;
+  verificationStatus?: 'verified' | 'html-page' | 'unreachable' | 'blocked' | 'unchecked';
+  detailPageUrl?: string;
+  hasDownloadHint?: boolean;
+  siteCategory?: string;
+  siteCategoryUrl?: string;
+  sourceId?: string;
+  sourceName?: string;
+  uploadDate?: string;
+  views?: string;
+  qualityLabel?: string;
+  keywords?: string[];
+  qualityVariants?: MediaItem[];
+  securityChecks: {
+    ssrfClean: boolean;
+    noXss: boolean;
+    validProtocol: boolean;
+    mimeVerified: boolean;
+  };
+}
+
+export interface SiteCategory {
+  id: string;
+  name: string;
+  slug: string;
+  url: string;
+  itemCount: number;
+  source: 'nav' | 'url' | 'section';
+  sourceId?: string;
+  sourceName?: string;
+}
+
+export interface SavedWebsiteSource {
+  id: string;
+  name: string;
+  url: string;
+  hostname: string;
+  addedAt: string;
+  lastSyncedAt?: string;
+  status: 'idle' | 'syncing' | 'ready' | 'error';
+  errorMessage?: string;
+  categoryCount: number;
+  videoCount: number;
+}
+
+export interface CategoryShelf {
+  key: string;
+  slug: string;
+  name: string;
+  url: string;
+  source: SiteCategory['source'];
+  sourceId?: string;
+  sourceName?: string;
+  items: MediaItem[];
+}
+
+export interface SourceShelfGroup {
+  sourceId: string;
+  sourceName: string;
+  hostname?: string;
+  videoCount: number;
+  categoryCount: number;
+  shelves: CategoryShelf[];
+}
+
+export interface DownloadCheckSummary {
+  hasDownloadLinks: boolean;
+  verifiedDownloadFiles: number;
+  candidateDownloadLinks: number;
+  directStreamCount: number;
+  onlinePlayerCount: number;
+  catalogCount?: number;
+  checkedCount: number;
+  note: string;
+}
+
+export interface ScraperConfig {
+  name: string;
+  version: string;
+  description: string;
+  allowedDomains?: string[];
+  selectors: {
+    videoSelector?: string;
+    audioSelector?: string;
+    titleSelector?: string;
+    descriptionSelector?: string;
+    thumbnailSelector?: string;
+    durationSelector?: string;
+  };
+  extractors: {
+    srcAttribute?: string;
+    posterAttribute?: string;
+  };
+  categoryRules?: Array<{
+    keyword: string;
+    category: MediaCategory;
+  }>;
+  rateLimit?: number; // max requests per minute
+  timeoutMs?: number; // in milliseconds
+  checksum?: string;
+}
+
+export interface SecurityEvent {
+  id: string;
+  timestamp: string;
+  type: 'SSRF_BLOCKED' | 'PRIVATE_IP_BLOCKED' | 'LOCALHOST_BLOCKED' | 'METADATA_ENDPOINT_BLOCKED' | 'MALICIOUS_CONFIG_REJECTED' | 'XSS_FILTERED' | 'RATE_LIMIT_EXCEEDED' | 'SAFE_EXTRACTION' | 'REDIRECT_REVALIDATED';
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFO';
+  targetUrl: string;
+  clientIp?: string;
+  details: string;
+  resolvedIp?: string;
+  actionTaken: 'BLOCKED' | 'SANITIZED' | 'ALLOWED';
+}
+
+export interface SecurityStats {
+  totalScrapes: number;
+  blockedAttacks: number;
+  activeJobs: number;
+  lastThreatAt?: string;
+  sandboxHealth: 'Optimal' | 'Degraded';
+  dnsRebindingProtected: boolean;
+  privateIpFilterActive: boolean;
+}
+
+export interface VpnLocation {
+  id: string;
+  country: string;
+  city: string;
+  flag: string;
+  pingMs: number;
+  status: 'Online' | 'Optimal' | 'Maintenance';
+  ipAddress: string;
+}
+
+export interface VpnConfig {
+  enabled: boolean;
+  currentLocationId: string;
+  dnsLeakProtection: boolean;
+  killSwitch: boolean;
+  encryption: 'AES-256-GCM' | 'ChaCha20-Poly1305';
+  stealthUserAgent: string;
+}
+
+export interface Playlist {
+  id: string;
+  name: string;
+  description: string;
+  items: MediaItem[];
+  createdAt: string;
+  updatedAt: string;
+}

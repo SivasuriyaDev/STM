@@ -13,6 +13,7 @@ import { validateGitHubUrl, validateScraperConfig } from './src/security/githubC
 import { crawlMediaBatch, buildDownloadCheckSummary } from './src/security/multiPageCrawler.ts';
 import { scraperRateLimiter, apiRateLimiter } from './src/security/rateLimiter.ts';
 import { securityLogger } from './src/security/securityLogger.ts';
+import { normalizeDohProvider, validateProxyUrlInput, resolveViaDoH } from './src/security/dohResolver.ts';
 import type { MediaItem } from './src/types/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -192,6 +193,12 @@ async function startServer() {
 
       const resolvedMp4Only = mp4Only !== false;
       const resolvedIncludeCatalog = includeCatalog !== false;
+      const resolvedDohProvider = normalizeDohProvider(body.dohProvider);
+      const proxyCheck = typeof body.proxyUrl === 'string' ? validateProxyUrlInput(body.proxyUrl) : { valid: true, normalized: '' };
+      if (!proxyCheck.valid) {
+        return res.status(400).json({ success: false, error: proxyCheck.error || 'Invalid proxy URL' });
+      }
+      const resolvedProxyUrl = proxyCheck.normalized || undefined;
 
       // 3. Hardened multi-page same-origin crawl batch (every page & redirect uses sandboxedFetch)
       const crawlResult = await crawlMediaBatch({
@@ -209,6 +216,8 @@ async function startServer() {
         perPageTimeoutMs: clampedTimeoutMs,
         totalBatchBudgetMs: 18000,
         userAgent: safeUserAgent,
+        dohProvider: resolvedDohProvider,
+        proxyUrl: resolvedProxyUrl,
       });
 
       securityLogger.incrementScrapes();
@@ -309,6 +318,12 @@ async function startServer() {
       }
 
       const resolvedMp4Only = body.mp4Only !== false;
+      const resolvedDohProvider = normalizeDohProvider(body.dohProvider);
+      const proxyCheck = typeof body.proxyUrl === 'string' ? validateProxyUrlInput(body.proxyUrl) : { valid: true, normalized: '' };
+      if (!proxyCheck.valid) {
+        return res.status(400).json({ success: false, error: proxyCheck.error || 'Invalid proxy URL' });
+      }
+      const resolvedProxyUrl = proxyCheck.normalized || undefined;
       const safeUserAgent = sanitizeHeaderValue(
         body.userAgent,
         'SecureStream-OTT-Scraper/2.1 (Hardened Sandbox; +https://securestream.internal)',
@@ -319,6 +334,8 @@ async function startServer() {
         timeoutMs: 6000,
         maxSizeBytes: 3 * 1024 * 1024,
         userAgent: safeUserAgent,
+        dohProvider: resolvedDohProvider,
+        proxyUrl: resolvedProxyUrl,
         stopOnBinaryMedia: true,
       });
 
@@ -369,6 +386,8 @@ async function startServer() {
               probeDownloadLink(item.streamUrl, {
                 timeoutMs: 3500,
                 userAgent: safeUserAgent,
+                dohProvider: resolvedDohProvider,
+                proxyUrl: resolvedProxyUrl,
               })
             )
           );
@@ -430,6 +449,59 @@ async function startServer() {
       return res.status(400).json({
         success: false,
         error: isSafeMessage ? rawMsg : 'Unable to resolve content page safely.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Live VPN / DoH / Proxy Routing Verification
+  // -------------------------------------------------------------
+  app.post('/api/vpn/test', checkApiRateLimit, async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const dohProvider = normalizeDohProvider(body.dohProvider);
+      const proxyCheck = typeof body.proxyUrl === 'string' ? validateProxyUrlInput(body.proxyUrl) : { valid: true, normalized: '' };
+      if (!proxyCheck.valid) {
+        return res.status(400).json({ success: false, error: proxyCheck.error || 'Invalid proxy URL' });
+      }
+      const proxyUrl = proxyCheck.normalized || undefined;
+
+      let dohLatencyMs: number | null = null;
+      if (dohProvider !== 'system') {
+        const doh = await resolveViaDoH('example.com', dohProvider, undefined, 4000);
+        dohLatencyMs = doh.latencyMs;
+      }
+
+      const startIp = Date.now();
+      const ipRes = await sandboxedFetch('https://api.ipify.org?format=json', {
+        timeoutMs: 4500,
+        maxSizeBytes: 8 * 1024,
+        dohProvider,
+        proxyUrl,
+      });
+      const routeLatencyMs = Date.now() - startIp;
+
+      let exitIp = '';
+      try {
+        const parsed = JSON.parse(ipRes.body) as { ip?: unknown };
+        if (typeof parsed.ip === 'string') exitIp = parsed.ip;
+      } catch {
+        // Ignore parse error if upstream changed
+      }
+
+      return res.json({
+        success: true,
+        dohProvider,
+        dohLatencyMs,
+        proxyActive: Boolean(proxyUrl),
+        routeLatencyMs,
+        exitIp,
+      });
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : 'Connection test failed';
+      return res.status(400).json({
+        success: false,
+        error: rawMsg,
       });
     }
   });

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Server, X, CheckCircle2, AlertTriangle, RotateCcw } from 'lucide-react';
-import { getApiBaseUrl, setApiBaseUrl } from '../utils/apiClient.ts';
+import { getApiBaseUrl, setApiBaseUrl, safeParseJsonResponse } from '../utils/apiClient.ts';
 
 interface ServerSettingsModalProps {
   isOpen: boolean;
@@ -43,16 +43,20 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
     setStatus(null);
     try {
       const check = await fetch(`${res.normalized}/api/security/stats`);
+      await safeParseJsonResponse(check);
       if (check.ok) {
         setStatus({ ok: true, message: 'Connected to backend server successfully.' });
         onSaved();
       } else {
         setStatus({ ok: false, message: `Saved URL, but server responded with HTTP ${check.status}.` });
       }
-    } catch {
+    } catch (err) {
       setStatus({
         ok: false,
-        message: 'Saved URL, but could not reach the server. Verify HTTPS and CORS settings.',
+        message:
+          err instanceof Error && err.message.includes('HTML')
+            ? err.message
+            : 'Saved URL, but could not reach the backend API. Verify HTTPS and CORS settings.',
       });
     } finally {
       setIsTesting(false);
@@ -80,9 +84,9 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
               <Server className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h3 className="font-extrabold text-base text-white">Backend API Server</h3>
+              <h3 className="font-extrabold text-base text-white">Backend API Server (Optional)</h3>
               <p className="text-xs text-zinc-400">
-                Required on Android APK to run the hardened scraper engine
+                Android APK works built-in on-device when left blank
               </p>
             </div>
           </div>
@@ -109,7 +113,7 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
               className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 font-mono focus:outline-none focus:border-red-500"
             />
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Leave blank on web to use the built-in same-origin API. On Android APK builds, enter your deployed Express server URL (or pass it via the GitHub Actions workflow input).
+              Leave blank to use the built-in server on web or built-in on-device scraping on Android. Only enter a URL if you want to route through your own hosted Express server.
             </p>
           </div>
 

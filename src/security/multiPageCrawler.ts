@@ -1,4 +1,4 @@
-import { MediaItem, DownloadCheckSummary, SiteCategory } from '../types/index.ts';
+import { MediaItem, DownloadCheckSummary, SiteCategory, DohProvider } from '../types/index.ts';
 import { sandboxedFetch, probeDownloadLink } from './sandboxedFetcher.ts';
 import {
   extractMediaFromHtml,
@@ -31,6 +31,8 @@ export interface CrawlBatchOptions {
   perPageTimeoutMs?: number;
   totalBatchBudgetMs?: number;
   userAgent?: string;
+  dohProvider?: DohProvider;
+  proxyUrl?: string;
 }
 
 export interface CrawlBatchResult {
@@ -204,6 +206,8 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
         timeoutMs: perPageTimeoutMs,
         maxSizeBytes: 64 * 1024,
         userAgent: options.userAgent,
+        dohProvider: options.dohProvider,
+        proxyUrl: options.proxyUrl,
         stopOnBinaryMedia: true,
       });
       const verifiedDirect = buildDirectMediaItem(
@@ -276,6 +280,8 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
         timeoutMs: Math.min(perPageTimeoutMs, Math.max(1500, totalBatchBudgetMs - (Date.now() - startTime))),
         maxSizeBytes: 3 * 1024 * 1024, // 3MB per page
         userAgent: options.userAgent,
+        dohProvider: options.dohProvider,
+        proxyUrl: options.proxyUrl,
         customHeaders: sameOriginHeaders,
         stopOnBinaryMedia: true,
       });
@@ -291,6 +297,8 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
               timeoutMs: Math.min(3500, Math.max(1500, totalBatchBudgetMs - (Date.now() - startTime))),
               maxSizeBytes: 3 * 1024 * 1024,
               userAgent: options.userAgent,
+              dohProvider: options.dohProvider,
+              proxyUrl: options.proxyUrl,
               customHeaders: sameOriginHeaders,
               stopOnBinaryMedia: true,
             });
@@ -498,6 +506,8 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
           probeDownloadLink(item.streamUrl, {
             timeoutMs: Math.min(3500, Math.max(1500, totalBatchBudgetMs - (Date.now() - startTime))),
             userAgent: options.userAgent,
+            dohProvider: options.dohProvider,
+            proxyUrl: options.proxyUrl,
           })
         )
       );

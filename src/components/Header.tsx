@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Search, X, Globe, Lock } from 'lucide-react';
+import { Search, X, Globe, Lock, Shield } from 'lucide-react';
 import { MAX_SAVED_SOURCES } from '../utils/sourceManager.ts';
 
 export type OttTab = 'home' | 'categories' | 'watchlist';
@@ -15,6 +15,8 @@ interface HeaderProps {
   onOpenSources: () => void;
   appLockEnabled?: boolean;
   onLockNow?: () => void;
+  vpnActive?: boolean;
+  onOpenVpn?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -28,6 +30,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenSources,
   appLockEnabled = false,
   onLockNow,
+  vpnActive = false,
+  onOpenVpn,
 }) => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -134,6 +138,24 @@ export const Header: React.FC<HeaderProps> = ({
               className="w-10 h-10 rounded-lg text-slate-300 hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#1d7bf5]"
             >
               <Search className="w-5 h-5" />
+            </button>
+          )}
+
+          {onOpenVpn && !searchOpen && !searchQuery && (
+            <button
+              type="button"
+              onClick={onOpenVpn}
+              aria-label="VPN and privacy routing settings"
+              title={vpnActive ? 'VPN & DoH Active' : 'VPN Settings'}
+              className="relative w-10 h-10 rounded-lg text-slate-300 hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#1d7bf5]"
+            >
+              <Shield className={`w-[18px] h-[18px] ${vpnActive ? 'text-emerald-400' : ''}`} />
+              {vpnActive && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#070b14]"
+                />
+              )}
             </button>
           )}
 

@@ -1,5 +1,7 @@
 import dns from 'dns';
 import net from 'net';
+import { resolveViaDoH } from './dohResolver.ts';
+import type { DohProvider } from '../types/index.ts';
 
 export interface UrlValidationResult {
   isSafe: boolean;
@@ -284,7 +286,10 @@ export function isDisallowedIp(ip: string): { blocked: boolean; code?: UrlValida
 /**
  * Validates a target URL against SSRF, DNS rebinding, and cloud metadata access.
  */
-export async function validateUrlForScraping(rawUrl: string): Promise<UrlValidationResult> {
+export async function validateUrlForScraping(
+  rawUrl: string,
+  options?: { dohProvider?: DohProvider }
+): Promise<UrlValidationResult> {
   if (!rawUrl || typeof rawUrl !== 'string') {
     return { isSafe: false, error: 'URL must be a non-empty string', errorCode: 'MALFORMED_URL' };
   }
@@ -379,10 +384,23 @@ export async function validateUrlForScraping(rawUrl: string): Promise<UrlValidat
     };
   }
 
-  // 4. DNS Pre-Resolution: Resolve all A and AAAA records
+  // 4. DNS Pre-Resolution: Resolve via selected encrypted DoH provider or system DNS
   try {
-    const addresses = await dns.promises.lookup(hostname, { all: true });
-    if (!addresses || addresses.length === 0) {
+    let resolvedIps: string[] = [];
+    if (options?.dohProvider && options.dohProvider !== 'system') {
+      try {
+        const doh = await resolveViaDoH(hostname, options.dohProvider);
+        resolvedIps = doh.ips;
+      } catch {
+        // Fallback cleanly to OS DNS if DoH endpoint is unreachable, still strictly SSRF-checked below
+      }
+    }
+    if (resolvedIps.length === 0) {
+      const addresses = await dns.promises.lookup(hostname, { all: true });
+      resolvedIps = (addresses || []).map((a) => a.address);
+    }
+
+    if (resolvedIps.length === 0) {
       return {
         isSafe: false,
         hostname,
@@ -390,8 +408,6 @@ export async function validateUrlForScraping(rawUrl: string): Promise<UrlValidat
         errorCode: 'DNS_RESOLUTION_FAILED',
       };
     }
-
-    const resolvedIps = addresses.map((a) => a.address);
 
     // Verify EVERY resolved IP
     for (const addr of resolvedIps) {

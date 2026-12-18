@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Plus, RefreshCw, Trash2, Globe, Loader2, Square, Server, Lock, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { X, Plus, RefreshCw, Trash2, Globe, Loader2, Square, Server, Lock, Shield, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { SavedWebsiteSource } from '../types/index.ts';
 import { MAX_SAVED_SOURCES, normalizeSourceUrl, canAddSource } from '../utils/sourceManager.ts';
 
@@ -25,6 +25,8 @@ interface SourcesDrawerModalProps {
   onOpenServerSettings: () => void;
   appLockEnabled?: boolean;
   onOpenAppLock?: () => void;
+  vpnEnabled?: boolean;
+  onOpenVpn?: () => void;
   hasSavedData?: boolean;
   onClearSavedData?: () => void;
 }
@@ -42,6 +44,8 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   onOpenServerSettings,
   appLockEnabled = false,
   onOpenAppLock,
+  vpnEnabled = false,
+  onOpenVpn,
   hasSavedData = false,
   onClearSavedData,
 }) => {
@@ -334,21 +338,33 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 sm:px-6 py-4 border-t border-white/[0.08] bg-[#0a101c] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-4">
+        <div className="px-5 sm:px-6 py-4 border-t border-white/[0.08] bg-[#0a101c] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3.5 sm:gap-4">
             <button
               type="button"
               onClick={onOpenServerSettings}
-              className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Server className="w-3.5 h-3.5" />
               Server URL
             </button>
+            {onOpenVpn && (
+              <button
+                type="button"
+                onClick={onOpenVpn}
+                className={`text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  vpnEnabled ? 'text-emerald-400 hover:text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Shield className="w-3.5 h-3.5" />
+                {vpnEnabled ? 'VPN On' : 'VPN'}
+              </button>
+            )}
             {onOpenAppLock && (
               <button
                 type="button"
                 onClick={onOpenAppLock}
-                className={`text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                className={`text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                   appLockEnabled ? 'text-[#6db5ff] hover:text-white' : 'text-slate-400 hover:text-white'
                 }`}
               >

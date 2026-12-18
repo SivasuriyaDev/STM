@@ -10,6 +10,7 @@ import { VideoPlayerModal } from './components/VideoPlayerModal.tsx';
 import { ServerSettingsModal } from './components/ServerSettingsModal.tsx';
 import { AppLockScreen } from './components/AppLockScreen.tsx';
 import { AppLockSettingsModal } from './components/AppLockSettingsModal.tsx';
+import { VpnManagerModal } from './components/VpnManagerModal.tsx';
 import emptyHeroBackdrop from './assets/images/cinema_empty_hero_1797630884142.jpg';
 import { isSafeHttpUrl, getSafeMediaUrl, isDirectVideoPreviewUrl } from './utils/safeUrl.ts';
 import {
@@ -17,8 +18,15 @@ import {
   AppLockConfig,
   sanitizeStoredAppLockConfig,
 } from './utils/appLock.ts';
+import {
+  VPN_STORAGE_KEY,
+  DEFAULT_VPN_CONFIG,
+  DEFAULT_VPN_LOCATION,
+  sanitizeStoredVpnConfig,
+  getEffectiveRoutingParams,
+} from './utils/vpnConfig.ts';
 import { PREFERRED_QUALITY_STORAGE_KEY } from './utils/playerOptions.ts';
-import { apiUrl } from './utils/apiClient.ts';
+import { runScraperRequest, resolveItemRequest } from './services/scraperApi.ts';
 import {
   MAX_SAVED_SOURCES,
   normalizeSourceUrl,
@@ -36,32 +44,12 @@ import {
   SavedWebsiteSource,
   SiteCategory,
   VpnConfig,
-  VpnLocation,
 } from './types/index.ts';
 
 const STORAGE_SOURCES = 'securestream_saved_sources_v1';
 const STORAGE_MEDIA = 'securestream_media';
 const STORAGE_CATEGORIES = 'securestream_site_categories';
 const STORAGE_WATCHLIST = 'securestream_watchlist';
-
-const DEFAULT_VPN_LOCATION: VpnLocation = {
-  id: 'sg-1',
-  country: 'Singapore',
-  city: 'Singapore',
-  flag: '🇸🇬',
-  pingMs: 16,
-  status: 'Optimal',
-  ipAddress: '139.180.201.44',
-};
-
-const DEFAULT_VPN_CONFIG: VpnConfig = {
-  enabled: true,
-  currentLocationId: 'sg-1',
-  dnsLeakProtection: true,
-  killSwitch: true,
-  encryption: 'AES-256-GCM',
-  stealthUserAgent: 'SecureStream-OTT-Scraper/2.1 (Hardened Sandbox; +https://securestream.internal)',
-};
 
 function sanitizeStoredMediaItems(raw: unknown): MediaItem[] {
   if (!Array.isArray(raw)) return [];
@@ -161,6 +149,28 @@ export default function App() {
   });
   const [isAppLockModalOpen, setIsAppLockModalOpen] = useState<boolean>(false);
 
+  const [vpnConfig, setVpnConfig] = useState<VpnConfig>(() => {
+    try {
+      const saved = localStorage.getItem(VPN_STORAGE_KEY);
+      if (saved) return sanitizeStoredVpnConfig(JSON.parse(saved));
+    } catch {}
+    return { ...DEFAULT_VPN_CONFIG };
+  });
+  const [isVpnModalOpen, setIsVpnModalOpen] = useState<boolean>(false);
+  const vpnConfigRef = useRef<VpnConfig>(vpnConfig);
+  useEffect(() => {
+    vpnConfigRef.current = vpnConfig;
+  }, [vpnConfig]);
+
+  const persistVpnConfig = useCallback((next: VpnConfig) => {
+    const clean = sanitizeStoredVpnConfig(next);
+    setVpnConfig(clean);
+    vpnConfigRef.current = clean;
+    try {
+      localStorage.setItem(VPN_STORAGE_KEY, JSON.stringify(clean));
+    } catch {}
+  }, []);
+
   const [currentTab, setCurrentTab] = useState<OttTab>('home');
   const [activeSourceFilter, setActiveSourceFilter] = useState<string>('all');
   const [selectedCategoryKey, setSelectedCategoryKey] = useState<string | null>(null);
@@ -198,6 +208,7 @@ export default function App() {
     setIsSourcesOpen(false);
     setIsServerModalOpen(false);
     setIsAppLockModalOpen(false);
+    setIsVpnModalOpen(false);
     setIsUnlocked(false);
   }, [appLockConfig]);
 
@@ -354,25 +365,21 @@ export default function App() {
     });
 
     try {
+      const routing = getEffectiveRoutingParams(vpnConfigRef.current);
       // Step 1: Initial homepage crawl (video-only + catalog titles + all website categories)
-      const res = await fetch(apiUrl('/api/scraper'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal,
-        body: JSON.stringify({
+      const data = await runScraperRequest(
+        {
           url: source.url,
           deepCrawl: true,
           mp4Only: true,
           includeCatalog: true,
           maxPagesInBatch: 6,
-          userAgent: DEFAULT_VPN_CONFIG.stealthUserAgent,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok || !data?.success) {
-        throw new Error(data?.error || 'Could not reach this website.');
-      }
+          userAgent: routing.userAgent,
+          dohProvider: routing.dohProvider,
+          proxyUrl: routing.proxyUrl,
+        },
+        signal
+      );
 
       const initialItems = filterVideoOnlyItems(
         (Array.isArray(data.items) ? data.items : []).map((i: MediaItem) => ({
@@ -422,21 +429,20 @@ export default function App() {
         });
 
         try {
-          const catRes = await fetch(apiUrl('/api/scraper'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal,
-            body: JSON.stringify({
+          const catRouting = getEffectiveRoutingParams(vpnConfigRef.current);
+          const catData = await runScraperRequest(
+            {
               url: cat.url,
               deepCrawl: false,
               mp4Only: true,
               includeCatalog: true,
               maxPagesInBatch: 2,
-              userAgent: DEFAULT_VPN_CONFIG.stealthUserAgent,
-            }),
-          });
-          if (!catRes.ok) continue;
-          const catData = await catRes.json();
+              userAgent: catRouting.userAgent,
+              dohProvider: catRouting.dohProvider,
+              proxyUrl: catRouting.proxyUrl,
+            },
+            signal
+          );
           if (!catData?.success) continue;
 
           const catItems = filterVideoOnlyItems(
@@ -490,6 +496,7 @@ export default function App() {
         );
       } else {
         const message = err instanceof Error ? err.message : 'Unable to sync website.';
+        setEmptyFormError(message);
         setSavedSources((prev) =>
           prev.map((s) => (s.id === source.id ? { ...s, status: 'error', errorMessage: message } : s))
         );
@@ -532,6 +539,14 @@ export default function App() {
       setEmptyFormError(normalized.error);
       return;
     }
+    const existingErrored = savedSources.find(
+      (s) => s.status === 'error' && s.hostname === normalized.hostname
+    );
+    if (existingErrored) {
+      setEmptyUrlInput('');
+      syncSingleSource(existingErrored);
+      return;
+    }
     const check = canAddSource(savedSources, normalized.url, normalized.hostname);
     if (!check.allowed) {
       setEmptyFormError(check.reason);
@@ -552,18 +567,16 @@ export default function App() {
     if (!detailUrl) return;
 
     try {
-      const res = await fetch(apiUrl('/api/scraper/resolve-item'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: detailUrl,
-          mp4Only: true,
-          userAgent: DEFAULT_VPN_CONFIG.stealthUserAgent,
-        }),
+      const routing = getEffectiveRoutingParams(vpnConfigRef.current);
+      const data = await resolveItemRequest({
+        url: detailUrl,
+        mp4Only: true,
+        userAgent: routing.userAgent,
+        dohProvider: routing.dohProvider,
+        proxyUrl: routing.proxyUrl,
       });
-      const data = await res.json();
       const best: MediaItem | null = data?.bestItem || null;
-      if (res.ok && data?.success && best) {
+      if (data?.success && best) {
         const directVariants: MediaItem[] = Array.isArray(data.items)
           ? data.items.filter(
               (v: MediaItem) =>
@@ -670,6 +683,11 @@ export default function App() {
         }}
         appLockEnabled={Boolean(appLockConfig?.enabled)}
         onLockNow={handleLockNow}
+        vpnActive={vpnConfig.enabled}
+        onOpenVpn={() => {
+          setActivePreviewId(null);
+          setIsVpnModalOpen(true);
+        }}
       />
 
       {/* Slim Global Auto-Sync Progress Bar */}
@@ -799,7 +817,7 @@ export default function App() {
                           placeholder="Paste website link (e.g. https://example.com)"
                           aria-label="Website URL to save"
                           disabled={Boolean(syncProgress)}
-                          className="flex-1 h-12 px-4 rounded-lg bg-[#0d1422]/90 border border-white/15 focus:border-[#1d7bf5] text-sm text-white placeholder:text-slate-400 focus:outline-none backdrop-blur-md"
+                          className="w-full sm:flex-1 h-12 shrink-0 px-4 rounded-lg bg-[#0d1422]/90 border border-white/15 focus:border-[#1d7bf5] text-sm text-white placeholder:text-slate-400 focus:outline-none backdrop-blur-md"
                         />
                         <button
                           type="submit"
@@ -810,10 +828,13 @@ export default function App() {
                           {syncProgress ? 'Loading...' : 'Add & Load'}
                         </button>
                       </div>
-                      {emptyFormError && (
+                      {(emptyFormError || (!syncProgress ? savedSources.find((s) => s.status === 'error')?.errorMessage : null)) && (
                         <p className="text-xs text-amber-300 flex items-center gap-1.5">
                           <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                          {emptyFormError}
+                          <span>
+                            {emptyFormError ||
+                              savedSources.find((s) => s.status === 'error')?.errorMessage}
+                          </span>
                         </p>
                       )}
                     </form>
@@ -989,7 +1010,7 @@ export default function App() {
           onClose={() => setActiveMediaForPlayer(null)}
           playlist={activeVideos}
           onSelectFromPlaylist={(item) => setActiveMediaForPlayer(item)}
-          vpnConfig={DEFAULT_VPN_CONFIG}
+          vpnConfig={vpnConfig}
           vpnLocation={DEFAULT_VPN_LOCATION}
         />
       )}
@@ -1014,6 +1035,11 @@ export default function App() {
           setIsSourcesOpen(false);
           setIsAppLockModalOpen(true);
         }}
+        vpnEnabled={vpnConfig.enabled}
+        onOpenVpn={() => {
+          setIsSourcesOpen(false);
+          setIsVpnModalOpen(true);
+        }}
         hasSavedData={
           savedSources.length > 0 ||
           mediaList.length > 0 ||
@@ -1021,6 +1047,18 @@ export default function App() {
           watchlist.length > 0
         }
         onClearSavedData={handleClearSavedData}
+      />
+
+      {/* VPN & Privacy Routing Settings Modal */}
+      <VpnManagerModal
+        isOpen={isVpnModalOpen}
+        onClose={() => setIsVpnModalOpen(false)}
+        vpnConfig={vpnConfig}
+        onUpdateConfig={persistVpnConfig}
+        onOpenServerSettings={() => {
+          setIsVpnModalOpen(false);
+          setIsServerModalOpen(true);
+        }}
       />
 
       {/* App Lock Settings Modal */}

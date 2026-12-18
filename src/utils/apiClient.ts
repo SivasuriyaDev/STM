@@ -1,8 +1,10 @@
+import { Capacitor } from '@capacitor/core';
+
 /**
  * Resolves backend API URLs so the app works seamlessly both:
  * - On Web (same-origin relative '/api/...')
- * - Inside an Android Capacitor APK (pointing to a user-configured HTTPS backend URL
- *   or build-time VITE_API_BASE_URL).
+ * - Inside an Android Capacitor APK (built-in on-device CapacitorHttp scraper by default,
+ *   or a user-configured HTTPS backend URL / build-time VITE_API_BASE_URL).
  */
 
 const STORAGE_KEY = 'securestream_api_base_url';
@@ -67,10 +69,41 @@ export function apiUrl(path: string): string {
 }
 
 export function isNativeAndroidApp(): boolean {
+  try {
+    if (typeof Capacitor?.isNativePlatform === 'function' && Capacitor.isNativePlatform()) {
+      return true;
+    }
+  } catch {
+    // Fall back to window checks in non-browser/test environments
+  }
   if (typeof window === 'undefined') return false;
   const win = window as unknown as { Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string } };
   if (typeof win.Capacitor?.isNativePlatform === 'function') {
     return win.Capacitor.isNativePlatform();
   }
   return window.location.protocol === 'capacitor:';
+}
+
+export async function safeParseJsonResponse<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+
+  if (!trimmed) {
+    throw new Error(`Empty response from server (HTTP ${res.status}).`);
+  }
+
+  if (contentType.includes('text/html') || trimmed.startsWith('<')) {
+    throw new Error(
+      isNativeAndroidApp()
+        ? 'Backend Server URL returned an HTML page instead of API data. Clear Server URL in Websites to use built-in Android loading.'
+        : 'Server returned an HTML page instead of API JSON. Please check your Server URL.'
+    );
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`Invalid API response format from server (HTTP ${res.status}).`);
+  }
 }

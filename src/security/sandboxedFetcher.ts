@@ -1,8 +1,12 @@
 import http from 'http';
 import https from 'https';
 import dns from 'dns';
+import net from 'net';
+import tls from 'tls';
 import { validateUrlForScraping } from './ssrfValidator.ts';
+import { validateProxyUrlInput } from './dohResolver.ts';
 import { securityLogger } from './securityLogger.ts';
+import type { DohProvider } from '../types/index.ts';
 
 export interface SandboxedFetchOptions {
   timeoutMs?: number;
@@ -12,6 +16,8 @@ export interface SandboxedFetchOptions {
   userAgent?: string;
   allowedHostnames?: string[];
   stopOnBinaryMedia?: boolean;
+  dohProvider?: DohProvider;
+  proxyUrl?: string;
 }
 
 export interface SandboxedFetchResponse {
@@ -104,12 +110,45 @@ export async function sandboxedFetch(
     }
   }
 
+  // Pre-validate optional proxy URL once (SSRF check on proxy host too)
+  let pinnedProxy: {
+    host: string;
+    port: number;
+    isHttps: boolean;
+    ip: string;
+    family: 4 | 6;
+  } | null = null;
+
+  if (options.proxyUrl && options.proxyUrl.trim()) {
+    const proxyCheck = validateProxyUrlInput(options.proxyUrl);
+    if (!proxyCheck.valid || !proxyCheck.normalized) {
+      throw new Error(`[SECURITY HARDENING] ${proxyCheck.error || 'Invalid proxy URL'}`);
+    }
+    const proxyParsed = new URL(proxyCheck.normalized);
+    const proxyValidation = await validateUrlForScraping(proxyCheck.normalized, {
+      dohProvider: options.dohProvider,
+    });
+    if (!proxyValidation.isSafe || !proxyValidation.resolvedIps?.length) {
+      throw new Error(`[SECURITY HARDENING] Proxy host blocked: ${proxyValidation.error || 'unsafe proxy target'}`);
+    }
+    const proxyIp = proxyValidation.resolvedIps[0];
+    pinnedProxy = {
+      host: proxyParsed.hostname,
+      port: proxyParsed.port ? parseInt(proxyParsed.port, 10) : proxyParsed.protocol === 'https:' ? 443 : 80,
+      isHttps: proxyParsed.protocol === 'https:',
+      ip: proxyIp,
+      family: proxyIp.includes(':') ? 6 : 4,
+    };
+  }
+
   let currentUrl = targetUrl;
   let redirectsRemaining = maxRedirects;
 
   while (true) {
-    // Phase 1: Validate URL and resolve DNS against SSRF/private IPs
-    const validation = await validateUrlForScraping(currentUrl);
+    // Phase 1: Validate URL and resolve DNS (via DoH if enabled) against SSRF/private IPs
+    const validation = await validateUrlForScraping(currentUrl, {
+      dohProvider: options.dohProvider,
+    });
     if (!validation.isSafe || !validation.sanitizedUrl) {
       securityLogger.logEvent({
         type:
@@ -144,6 +183,7 @@ export async function sandboxedFetch(
     }
 
     const isHttps = parsed.protocol === 'https:';
+    const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
     const chosenIp = validation.resolvedIps![0];
     const chosenFamily = chosenIp.includes(':') ? 6 : 4;
 
@@ -153,7 +193,50 @@ export async function sandboxedFetch(
       throw new Error(`[EXECUTION TIMEOUT] Scraper request exceeded total budget of ${timeoutMs}ms`);
     }
 
-    // Connect directly to the pinned safe IP to prevent DNS Rebinding TOCTOU attacks
+    let tunnelSocket: net.Socket | tls.TLSSocket | undefined;
+    if (pinnedProxy) {
+      tunnelSocket = await new Promise<net.Socket | tls.TLSSocket>((resolveTunnel, rejectTunnel) => {
+        const proxyClient = pinnedProxy!.isHttps ? https : http;
+        const authority = `${normalizedHost}:${targetPort}`;
+        const connectReq = proxyClient.request({
+          hostname: pinnedProxy!.host,
+          port: pinnedProxy!.port,
+          method: 'CONNECT',
+          path: authority,
+          servername: pinnedProxy!.isHttps ? pinnedProxy!.host : undefined,
+          headers: { Host: authority },
+          timeout: Math.min(remainingBudgetMs, 5000),
+          lookup: (_h, opts, cb) => {
+            if (opts && opts.all) {
+              cb(null, [{ address: pinnedProxy!.ip, family: pinnedProxy!.family }]);
+            } else {
+              cb(null, pinnedProxy!.ip, pinnedProxy!.family);
+            }
+          },
+        });
+        connectReq.on('connect', (connectRes, socket) => {
+          if (connectRes.statusCode !== 200) {
+            socket.destroy();
+            rejectTunnel(new Error(`Proxy server refused tunnel (HTTP ${connectRes.statusCode})`));
+            return;
+          }
+          if (isHttps) {
+            const tlsSock = tls.connect({ socket, servername: normalizedHost });
+            tlsSock.once('error', rejectTunnel);
+            resolveTunnel(tlsSock);
+          } else {
+            resolveTunnel(socket);
+          }
+        });
+        connectReq.on('timeout', () => {
+          connectReq.destroy(new Error('[EXECUTION TIMEOUT] Proxy connection timed out'));
+        });
+        connectReq.on('error', rejectTunnel);
+        connectReq.end();
+      });
+    }
+
+    // Connect directly to the pinned safe IP (or through validated proxy tunnel) to prevent DNS Rebinding TOCTOU attacks
     const response = await new Promise<{
       statusCode: number;
       headers: http.IncomingHttpHeaders;
@@ -167,7 +250,7 @@ export async function sandboxedFetch(
 
       const reqOptions: https.RequestOptions = {
         hostname: normalizedHost,
-        port: parsed.port || (isHttps ? 443 : 80),
+        port: targetPort,
         path: parsed.pathname + parsed.search,
         method: 'GET',
         // Explicitly preserve TLS SNI hostname when connecting via pinned IP
@@ -180,18 +263,25 @@ export async function sandboxedFetch(
           ...safeCustomHeaders,
         },
         timeout: remainingBudgetMs,
-        // Handle both standard and Node 20+ { all: true } lookup signatures
-        lookup: (
-          _hostname: string,
-          opts: dns.LookupOptions,
-          callback: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void
-        ) => {
-          if (opts && opts.all) {
-            callback(null, [{ address: chosenIp, family: chosenFamily }]);
-          } else {
-            callback(null, chosenIp, chosenFamily);
-          }
-        },
+        ...(tunnelSocket
+          ? {
+              agent: false,
+              createConnection: () => tunnelSocket!,
+            }
+          : {
+              // Handle both standard and Node 20+ { all: true } lookup signatures
+              lookup: (
+                _hostname: string,
+                opts: dns.LookupOptions,
+                callback: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void
+              ) => {
+                if (opts && opts.all) {
+                  callback(null, [{ address: chosenIp, family: chosenFamily }]);
+                } else {
+                  callback(null, chosenIp, chosenFamily);
+                }
+              },
+            }),
       };
 
       const client = isHttps ? https : http;
@@ -418,7 +508,7 @@ export function isProbableDownloadResponse(
  */
 export async function probeDownloadLink(
   targetUrl: string,
-  options: { timeoutMs?: number; userAgent?: string } = {}
+  options: { timeoutMs?: number; userAgent?: string; dohProvider?: DohProvider; proxyUrl?: string } = {}
 ): Promise<DownloadProbeResult> {
   try {
     const res = await sandboxedFetch(targetUrl, {
@@ -426,6 +516,8 @@ export async function probeDownloadLink(
       maxSizeBytes: 128 * 1024,
       maxRedirects: 4,
       userAgent: options.userAgent,
+      dohProvider: options.dohProvider,
+      proxyUrl: options.proxyUrl,
       stopOnBinaryMedia: true,
     });
     const contentType = String(res.headers['content-type'] || '');

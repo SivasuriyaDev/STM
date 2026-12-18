@@ -163,6 +163,8 @@ export interface VpnLocation {
   ipAddress: string;
 }
 
+export type DohProvider = 'system' | 'cloudflare' | 'google' | 'quad9';
+
 export interface VpnConfig {
   enabled: boolean;
   currentLocationId: string;
@@ -170,6 +172,8 @@ export interface VpnConfig {
   killSwitch: boolean;
   encryption: 'AES-256-GCM' | 'ChaCha20-Poly1305';
   stealthUserAgent: string;
+  dohProvider?: DohProvider;
+  proxyUrl?: string;
 }
 
 export interface Playlist {

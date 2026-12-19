@@ -18,8 +18,6 @@ import {
   Music,
   Film,
   Settings,
-  Smartphone,
-  Monitor,
   RefreshCw,
   Loader2,
   AlertTriangle,
@@ -29,6 +27,9 @@ import {
   SkipForward,
   Tv,
   Layers,
+  Lock,
+  Unlock,
+  Expand,
 } from 'lucide-react';
 import { DrmConfig, DrmSystemType, MediaItem, PlayerEnginePreference, VpnConfig, VpnLocation } from '../types/index.ts';
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
@@ -58,14 +59,18 @@ import {
   shouldUseShakaEngine,
 } from '../utils/drmSupport.ts';
 import {
-  OrientationMode,
   PREFERRED_QUALITY_STORAGE_KEY,
   QualityTier,
   ResolvedQualityOption,
+  VideoFitMode,
   buildQualityOptions,
-  getNextOrientationMode,
-  getNextRotationDeg,
+  getRotatedLandscapeStageStyle,
+  isLandscapeViewport,
   isValidQualityTier,
+  loadStoredAutoRotate,
+  loadStoredVideoFit,
+  saveStoredAutoRotate,
+  saveStoredVideoFit,
   selectInitialQualityOption,
 } from '../utils/playerOptions.ts';
 import { getSeriesPlaybackContext } from '../utils/episodeOrganizer.ts';
@@ -100,6 +105,20 @@ type OrientationApi = ScreenOrientation & {
   unlock?: () => void;
 };
 
+type WebkitDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void>;
+};
+
+type WebkitElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void>;
+};
+
+type WebkitVideoElement = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+};
+
 type PlaybackStatus = 'idle' | 'loading' | 'ready' | 'retrying' | 'error';
 
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
@@ -119,10 +138,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const shakaDestroyPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const nativeSessionRef = useRef<NativePlayerSession | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const qualityMenuRef = useRef<HTMLDivElement>(null);
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const settingsMenuRef = useRef<HTMLDivElement>(null);
   const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rotateFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSeekRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
   const hlsMediaRecoveryCountRef = useRef(0);
+  const autoEnteredFsRef = useRef(false);
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' }>({ time: 0, side: 'center' });
+  const isSeekingRef = useRef(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
@@ -131,11 +155,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Fullscreen, auto-rotate & clean screen-lock states
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isViewportFullscreen, setIsViewportFullscreen] = useState(false);
+  const [isRotatedLandscape, setIsRotatedLandscape] = useState(false);
+  const [isOrientationLockedNative, setIsOrientationLockedNative] = useState(false);
+  const [autoRotateEnabled, setAutoRotateEnabled] = useState<boolean>(() => loadStoredAutoRotate());
+  const [videoFit, setVideoFit] = useState<VideoFitMode>(() => loadStoredVideoFit());
+  const [isControlsLocked, setIsControlsLocked] = useState(false);
+
   const [showControls, setShowControls] = useState(true);
   const [showQueue, setShowQueue] = useState(false);
-  const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [seekGestureHint, setSeekGestureHint] = useState<{ side: 'left' | 'right'; text: string } | null>(null);
 
   // Player engine preference (Auto launches Native Android ExoPlayer in APK; Web uses HTML5/HLS/Shaka)
   const [playerEngine, setPlayerEngine] = useState<PlayerEnginePreference>(() => loadStoredPlayerEngine());
@@ -143,7 +178,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [nativeErrorMsg, setNativeErrorMsg] = useState<string | null>(null);
   const [nativeLaunchNonce, setNativeLaunchNonce] = useState(0);
 
-  // Automatic playback recovery state (direct -> media proxy -> mirror candidates -> re-resolve)
+  // Automatic playback recovery state
   const [candidateIdx, setCandidateIdx] = useState(0);
   const [useProxy, setUseProxy] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -176,12 +211,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return 'auto';
   });
 
-  // Orientation & visual rotation state (works with native Android/browser API + CSS fallback)
-  const [orientationMode, setOrientationMode] = useState<OrientationMode>('auto');
-  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 180 | 270>(0);
-  const [orientationNotice, setOrientationNotice] = useState<string | null>(null);
-
-  // Find matching same-title alternates from playlist (if the site listed 4K/1080p/720p as separate rows)
   const qualityOptions = useMemo<ResolvedQualityOption[]>(() => {
     if (!media || media.mediaType !== 'video') return [];
     const baseTitle = media.title.toLowerCase().replace(/\b(?:4k|uhd|2160p|2k|qhd|1440p|fhd|1080p|720p|480p|360p|hd|sd)\b/g, '').trim();
@@ -199,15 +228,38 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const isPageCard = isUnplayablePageItem(media);
   const isExternalPlayer = isExternalEmbedItem(media);
-
   const isNativeAndroid = isNativeAndroidApp();
   const isAndroidEnv = isNativeAndroid || isAndroidBrowserOrDevice();
-  const seriesContext = useMemo(
-    () => getSeriesPlaybackContext(media, playlist),
-    [media, playlist]
-  );
+  const seriesContext = useMemo(() => getSeriesPlaybackContext(media, playlist), [media, playlist]);
 
-  // Re-evaluate initial quality & recovery state whenever media or resolved stream URL changes
+  const isFullscreen = isNativeFullscreen || isViewportFullscreen || isRotatedLandscape;
+
+  const flashToast = useCallback((text: string) => {
+    setToastMsg(text);
+    setTimeout(() => setToastMsg((prev) => (prev === text ? null : prev)), 2200);
+  }, []);
+
+  const scheduleHideControls = useCallback((playingNow: boolean) => {
+    if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+    if (!playingNow) {
+      setShowControls(true);
+      return;
+    }
+    controlsTimeoutRef.current = setTimeout(() => {
+      setShowControls(false);
+    }, 3200);
+  }, []);
+
+  const revealControls = useCallback(() => {
+    setShowControls(true);
+    scheduleHideControls(isPlaying);
+  }, [isPlaying, scheduleHideControls]);
+
+  useEffect(() => {
+    scheduleHideControls(isPlaying);
+  }, [isPlaying, scheduleHideControls]);
+
+  // Reset state cleanly when media item changes
   useEffect(() => {
     if (!media) return;
     if (media.mediaType === 'video') {
@@ -218,10 +270,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setDuration(media.duration || 0);
     setIsPlaying(false);
     setHasStartedPlayback(false);
-    setShowQualityMenu(false);
-    setOrientationMode('auto');
-    setRotationDeg(0);
-    setOrientationNotice(null);
+    setShowSettingsMenu(false);
+    setIsControlsLocked(false);
+    setShowControls(true);
+    setToastMsg(null);
     setCandidateIdx(0);
     setUseProxy(false);
     setPlaybackErrorMsg(null);
@@ -245,7 +297,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     pendingSeekRef.current = null;
   }, [media?.id, media?.streamUrl, media?.format, media?.playLinkAttached, media?.drm]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Probe real EME DRM capabilities once when modal mounts
+  // Probe EME DRM capabilities once
   useEffect(() => {
     let active = true;
     detectDeviceDrmCapabilities()
@@ -313,10 +365,255 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const getActiveMediaEl = (): HTMLMediaElement | null =>
     media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
 
-  const flashOrientationNotice = useCallback((text: string) => {
-    setOrientationNotice(text);
-    setTimeout(() => setOrientationNotice((prev) => (prev === text ? null : prev)), 2200);
+  const unlockNativeOrientation = useCallback(() => {
+    if (rotateFallbackTimerRef.current) {
+      clearTimeout(rotateFallbackTimerRef.current);
+      rotateFallbackTimerRef.current = null;
+    }
+    try {
+      const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as OrientationApi | undefined;
+      ori?.unlock?.();
+    } catch {
+      // Ignore unsupported orientation API
+    }
+    setIsOrientationLockedNative(false);
   }, []);
+
+  const enterNativeFullscreen = useCallback(async () => {
+    const container = containerRef.current as WebkitElement | null;
+    const videoEl = videoRef.current as WebkitVideoElement | null;
+    if (container && typeof container.requestFullscreen === 'function') {
+      try {
+        await container.requestFullscreen();
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (container && typeof container.webkitRequestFullscreen === 'function') {
+      try {
+        await container.webkitRequestFullscreen();
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (videoEl && typeof videoEl.webkitEnterFullscreen === 'function') {
+      try {
+        videoEl.webkitEnterFullscreen();
+        return true;
+      } catch {
+        // Viewport fullscreen already covers cleanly
+      }
+    }
+    return false;
+  }, []);
+
+  const exitNativeFullscreen = useCallback(async () => {
+    const doc = document as WebkitDocument;
+    if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+      try {
+        await doc.exitFullscreen();
+      } catch {}
+    } else if (doc.webkitFullscreenElement && typeof doc.webkitExitFullscreen === 'function') {
+      try {
+        await doc.webkitExitFullscreen();
+      } catch {}
+    }
+  }, []);
+
+  const tryLockLandscapeNative = useCallback(async (): Promise<boolean> => {
+    const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as OrientationApi | undefined;
+    if (!ori || typeof ori.lock !== 'function') return false;
+    try {
+      await ori.lock('landscape');
+      setIsOrientationLockedNative(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const activateRotatedLandscapeFallback = useCallback(async () => {
+    unlockNativeOrientation();
+    await exitNativeFullscreen();
+    setIsViewportFullscreen(true);
+    setIsRotatedLandscape(true);
+  }, [unlockNativeOrientation, exitNativeFullscreen]);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    revealControls();
+    if (isFullscreen) {
+      autoEnteredFsRef.current = false;
+      setIsViewportFullscreen(false);
+      setIsRotatedLandscape(false);
+      setIsControlsLocked(false);
+      unlockNativeOrientation();
+      await exitNativeFullscreen();
+      return;
+    }
+
+    autoEnteredFsRef.current = false;
+    setIsViewportFullscreen(true);
+    await enterNativeFullscreen();
+
+    const currentlyPortrait =
+      typeof window !== 'undefined' && !isLandscapeViewport(window.innerWidth, window.innerHeight);
+    if (autoRotateEnabled && currentlyPortrait && typeof window !== 'undefined' && window.innerWidth <= 768) {
+      const locked = await tryLockLandscapeNative();
+      if (!locked) {
+        await activateRotatedLandscapeFallback();
+        flashToast('Landscape fullscreen');
+      } else {
+        if (rotateFallbackTimerRef.current) clearTimeout(rotateFallbackTimerRef.current);
+        rotateFallbackTimerRef.current = setTimeout(() => {
+          rotateFallbackTimerRef.current = null;
+          if (typeof window !== 'undefined' && !isLandscapeViewport(window.innerWidth, window.innerHeight)) {
+            void activateRotatedLandscapeFallback();
+            flashToast('Landscape fullscreen');
+          }
+        }, 160);
+      }
+    }
+  }, [
+    isFullscreen,
+    revealControls,
+    unlockNativeOrientation,
+    exitNativeFullscreen,
+    enterNativeFullscreen,
+    autoRotateEnabled,
+    tryLockLandscapeNative,
+    activateRotatedLandscapeFallback,
+    flashToast,
+  ]);
+
+  const handleToggleRotate = useCallback(async () => {
+    revealControls();
+    if (isRotatedLandscape || isOrientationLockedNative) {
+      setIsRotatedLandscape(false);
+      setIsViewportFullscreen(false);
+      unlockNativeOrientation();
+      await exitNativeFullscreen();
+      flashToast('Portrait view');
+      return;
+    }
+
+    const currentlyLandscape =
+      typeof window !== 'undefined' && isLandscapeViewport(window.innerWidth, window.innerHeight);
+
+    if (currentlyLandscape && isFullscreen) {
+      autoEnteredFsRef.current = false;
+      setIsViewportFullscreen(false);
+      setIsRotatedLandscape(false);
+      unlockNativeOrientation();
+      await exitNativeFullscreen();
+      flashToast('Exited landscape');
+      return;
+    }
+
+    autoEnteredFsRef.current = false;
+    setIsViewportFullscreen(true);
+    await enterNativeFullscreen();
+
+    const locked = await tryLockLandscapeNative();
+    if (!locked) {
+      await activateRotatedLandscapeFallback();
+      flashToast('Landscape mode');
+      return;
+    }
+
+    if (rotateFallbackTimerRef.current) clearTimeout(rotateFallbackTimerRef.current);
+    rotateFallbackTimerRef.current = setTimeout(() => {
+      rotateFallbackTimerRef.current = null;
+      if (typeof window !== 'undefined' && !isLandscapeViewport(window.innerWidth, window.innerHeight)) {
+        void activateRotatedLandscapeFallback();
+      }
+    }, 160);
+    flashToast('Landscape mode');
+  }, [
+    revealControls,
+    isRotatedLandscape,
+    isOrientationLockedNative,
+    isFullscreen,
+    unlockNativeOrientation,
+    exitNativeFullscreen,
+    enterNativeFullscreen,
+    tryLockLandscapeNative,
+    activateRotatedLandscapeFallback,
+    flashToast,
+  ]);
+
+  // Real Device Auto-Rotate: rotating mobile/tablet into landscape automatically expands to fullscreen,
+  // and rotating back to portrait restores normal view (without triggering non-gesture fullscreen warnings).
+  useEffect(() => {
+    if (!media || media.mediaType !== 'video' || isPageCard || isExternalPlayer || useNativePlayer) return;
+    if (!autoRotateEnabled || typeof window === 'undefined') return;
+
+    const handleDeviceOrientationChange = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const landscape = isLandscapeViewport(w, h);
+      const isCompactDevice = Math.min(w, h) <= 680;
+      if (!isCompactDevice) return;
+
+      if (landscape) {
+        setIsRotatedLandscape(false);
+        if (!isNativeFullscreen && !isViewportFullscreen) {
+          autoEnteredFsRef.current = true;
+          setIsViewportFullscreen(true);
+        }
+      } else {
+        if (autoEnteredFsRef.current) {
+          autoEnteredFsRef.current = false;
+          setIsViewportFullscreen(false);
+          setIsControlsLocked(false);
+          void exitNativeFullscreen();
+        }
+      }
+    };
+
+    const mql = window.matchMedia?.('(orientation: landscape)');
+    window.addEventListener('orientationchange', handleDeviceOrientationChange);
+    window.addEventListener('resize', handleDeviceOrientationChange);
+    mql?.addEventListener?.('change', handleDeviceOrientationChange);
+    screen.orientation?.addEventListener?.('change', handleDeviceOrientationChange);
+
+    return () => {
+      window.removeEventListener('orientationchange', handleDeviceOrientationChange);
+      window.removeEventListener('resize', handleDeviceOrientationChange);
+      mql?.removeEventListener?.('change', handleDeviceOrientationChange);
+      screen.orientation?.removeEventListener?.('change', handleDeviceOrientationChange);
+    };
+  }, [
+    media,
+    isPageCard,
+    isExternalPlayer,
+    useNativePlayer,
+    autoRotateEnabled,
+    isNativeFullscreen,
+    isViewportFullscreen,
+    exitNativeFullscreen,
+  ]);
+
+  // Track browser fullscreenchange + unlock orientation on unmount
+  useEffect(() => {
+    const doc = document as WebkitDocument;
+    const onFsChange = () => {
+      const fs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      setIsNativeFullscreen(fs);
+      if (!fs && !isViewportFullscreen && !isRotatedLandscape) {
+        unlockNativeOrientation();
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+      unlockNativeOrientation();
+    };
+  }, [isViewportFullscreen, isRotatedLandscape, unlockNativeOrientation]);
 
   const triggerPlaybackRecovery = useCallback(
     (reason: string) => {
@@ -324,7 +621,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         setUseProxy(true);
         setPlaybackStatus('retrying');
         setPlaybackErrorMsg(null);
-        flashOrientationNotice('Retrying via secure media proxy...');
+        flashToast('Retrying via secure media proxy...');
         return;
       }
       if (candidateIdx + 1 < playableCandidates.length) {
@@ -333,86 +630,28 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hlsMediaRecoveryCountRef.current = 0;
         setPlaybackStatus('retrying');
         setPlaybackErrorMsg(null);
-        flashOrientationNotice(`Switching to alternate stream (${candidateIdx + 2}/${playableCandidates.length})`);
+        flashToast(`Switching stream (${candidateIdx + 2}/${playableCandidates.length})`);
         return;
       }
       setIsPlaying(false);
-      setOrientationNotice(null);
+      setToastMsg(null);
       setPlaybackStatus('error');
       setPlaybackErrorMsg(reason);
     },
-    [useProxy, rawCandidateUrl, candidateIdx, playableCandidates.length, flashOrientationNotice]
+    [useProxy, rawCandidateUrl, candidateIdx, playableCandidates.length, flashToast]
   );
   const triggerPlaybackRecoveryRef = useRef(triggerPlaybackRecovery);
   triggerPlaybackRecoveryRef.current = triggerPlaybackRecovery;
-  const unlockNativeOrientation = useCallback(() => {
-    try {
-      const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as OrientationApi | undefined;
-      ori?.unlock?.();
-    } catch {
-      // Ignore unsupported orientation API
-    }
-  }, []);
-
-  const applyOrientationMode = useCallback(
-    async (mode: OrientationMode) => {
-      setOrientationMode(mode);
-      const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as OrientationApi | undefined;
-
-      if (mode === 'auto') {
-        setRotationDeg(0);
-        unlockNativeOrientation();
-        flashOrientationNotice('Orientation: Auto');
-        return;
-      }
-
-      let nativeLocked = false;
-      if (ori && typeof ori.lock === 'function') {
-        try {
-          await ori.lock(mode);
-          nativeLocked = true;
-          setRotationDeg(0);
-        } catch {
-          nativeLocked = false;
-        }
-      }
-
-      if (nativeLocked) {
-        flashOrientationNotice(`Locked to ${mode === 'landscape' ? 'Landscape' : 'Portrait'}`);
-      } else {
-        const isCurrentlyLandscape = typeof window !== 'undefined' ? window.innerWidth >= window.innerHeight : true;
-        if (mode === 'landscape') {
-          setRotationDeg(isCurrentlyLandscape ? 0 : 90);
-          flashOrientationNotice(isCurrentlyLandscape ? 'Landscape fit' : 'Rotated to Landscape');
-        } else {
-          setRotationDeg(0);
-          flashOrientationNotice('Portrait fit');
-        }
-      }
-    },
-    [unlockNativeOrientation, flashOrientationNotice]
-  );
-
-  const handleCycleOrientation = () => {
-    const next = getNextOrientationMode(orientationMode);
-    void applyOrientationMode(next);
-  };
-
-  const handleRotate90 = () => {
-    const next = getNextRotationDeg(rotationDeg);
-    setRotationDeg(next);
-    flashOrientationNotice(`Rotated ${next}°`);
-  };
 
   const handleSelectQuality = (opt: ResolvedQualityOption) => {
     setPreferredQuality(opt.tier);
     try {
       localStorage.setItem(PREFERRED_QUALITY_STORAGE_KEY, opt.tier);
     } catch {}
-    setShowQualityMenu(false);
+    setShowSettingsMenu(false);
 
     if (!opt.available || !opt.streamUrl) {
-      flashOrientationNotice(`Preferred ${opt.shortLabel} saved`);
+      flashToast(`Preferred ${opt.shortLabel} saved`);
       return;
     }
 
@@ -431,46 +670,42 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setPlaybackErrorMsg(null);
     setPlaybackStatus('loading');
     setSelectedQualityTier(opt.tier);
-    flashOrientationNotice(`Quality: ${opt.shortLabel}`);
+    flashToast(`Quality: ${opt.shortLabel}`);
   };
 
   // Sync playback rate
   useEffect(() => {
     const el = getActiveMediaEl();
-    if (el) {
-      el.playbackRate = playbackRate;
-    }
+    if (el) el.playbackRate = playbackRate;
   }, [playbackRate, media]);
 
-  const handleSwitchPlayerEngine = useCallback(
-    (nextEngine: PlayerEnginePreference) => {
-      saveStoredPlayerEngine(nextEngine);
-      setPlayerEngine(nextEngine);
-      if (nextEngine === 'web') {
-        void nativeSessionRef.current?.cleanup();
-        nativeSessionRef.current = null;
-        setNativeStatus('idle');
-        setNativeErrorMsg(null);
-        setPlaybackStatus('loading');
-        setPlaybackErrorMsg(null);
-        setRetryNonce((n) => n + 1);
-      } else {
-        if (hlsRef.current) {
-          hlsRef.current.destroy();
-          hlsRef.current = null;
-        }
-        if (shakaRef.current) {
-          void shakaRef.current.destroy().catch(() => {});
-          shakaRef.current = null;
-        }
-        setNativeErrorMsg(null);
-        setNativeLaunchNonce((n) => n + 1);
+  const handleSwitchPlayerEngine = useCallback((nextEngine: PlayerEnginePreference) => {
+    saveStoredPlayerEngine(nextEngine);
+    setPlayerEngine(nextEngine);
+    setShowSettingsMenu(false);
+    if (nextEngine === 'web') {
+      void nativeSessionRef.current?.cleanup();
+      nativeSessionRef.current = null;
+      setNativeStatus('idle');
+      setNativeErrorMsg(null);
+      setPlaybackStatus('loading');
+      setPlaybackErrorMsg(null);
+      setRetryNonce((n) => n + 1);
+    } else {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
       }
-    },
-    []
-  );
+      if (shakaRef.current) {
+        void shakaRef.current.destroy().catch(() => {});
+        shakaRef.current = null;
+      }
+      setNativeErrorMsg(null);
+      setNativeLaunchNonce((n) => n + 1);
+    }
+  }, []);
 
-  // Launch Native Android ExoPlayer automatically when inside Capacitor Android APK
+  // Native Android ExoPlayer launcher
   useEffect(() => {
     if (!useNativePlayer || !media || media.mediaType !== 'video' || !rawCandidateUrl) {
       if (nativeSessionRef.current) {
@@ -527,7 +762,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     };
   }, [useNativePlayer, media?.id, rawCandidateUrl, nativeLaunchNonce, vpnConfig?.stealthUserAgent]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Attach Shaka Player (DASH + Widevine/PlayReady/ClearKey/FairPlay DRM), HLS.js, or direct HTML5 stream cleanly
+  // Attach Shaka / HLS.js / Direct HTML5 stream
   useEffect(() => {
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -552,7 +787,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         shaka.polyfill.installAll();
         shakaPolyfillsInstalled = true;
       }
-
       if (!shaka.Player.isBrowserSupported()) {
         triggerPlaybackRecoveryRef.current('DASH / DRM playback (EME/MSE) is not supported in this browser.');
         return;
@@ -571,27 +805,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const drmCfg = buildShakaDrmConfiguration(activeDrm, (licUrl) =>
         shouldProxyLicense ? buildDrmLicenseProxyUrl(licUrl, refUrl) : licUrl
       );
-
-      const shakaRetryParams = {
-        maxAttempts: 2,
-        baseDelay: 400,
-        backoffFactor: 1.5,
-        timeout: 8000,
-      };
+      const shakaRetryParams = { maxAttempts: 2, baseDelay: 400, backoffFactor: 1.5, timeout: 8000 };
 
       shakaPlayer.configure({
-        drm: {
-          ...drmCfg,
-          retryParameters: shakaRetryParams,
-        },
-        manifest: {
-          retryParameters: shakaRetryParams,
-        },
-        streaming: {
-          bufferingGoal: 24,
-          rebufferingGoal: 4,
-          retryParameters: shakaRetryParams,
-        },
+        drm: { ...drmCfg, retryParameters: shakaRetryParams },
+        manifest: { retryParameters: shakaRetryParams },
+        streaming: { bufferingGoal: 24, rebufferingGoal: 4, retryParameters: shakaRetryParams },
       });
 
       const netEngine = shakaPlayer.getNetworkingEngine();
@@ -608,13 +827,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             }
             return;
           }
-
           if (type === shaka.net.NetworkingEngine.RequestType.LICENSE) {
             if (activeDrm?.headers) {
-              request.headers = {
-                ...request.headers,
-                ...activeDrm.headers,
-              };
+              request.headers = { ...request.headers, ...activeDrm.headers };
             }
             if (shouldProxyLicense) {
               request.uris = request.uris.map((u) =>
@@ -629,7 +844,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
       const formatShakaError = (detail: { code?: number; message?: string } | undefined): string => {
         const code = Number(detail?.code || 0);
-        if (code === 6001) return 'DRM key system (Widevine / PlayReady / ClearKey) is unavailable on this browser or device.';
+        if (code === 6001) return 'DRM key system (Widevine / PlayReady / ClearKey) is unavailable on this device.';
         if (code === 6007 || code === 6008) return 'DRM license request failed or was rejected by the license server.';
         if (code === 6012) return 'DRM license has expired for this stream.';
         if (code === 6014) return 'This encrypted stream requires a DRM license URL or ClearKey key.';
@@ -647,7 +862,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const onShakaError = (evt: Event) => {
         if (cancelled) return;
         const customEvt = evt as Event & { detail?: { code?: number; message?: string; severity?: number } };
-        if (customEvt?.detail?.severity === 1) return; // Recoverable warning
+        if (customEvt?.detail?.severity === 1) return;
         failOnce(customEvt?.detail);
       };
 
@@ -666,23 +881,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           if (pendingSeekRef.current) {
             const { time, resumePlay } = pendingSeekRef.current;
             pendingSeekRef.current = null;
-            try {
-              el.currentTime = time;
-            } catch {}
+            try { el.currentTime = time; } catch {}
             if (resumePlay) {
-              el.play().then(() => {
-                setIsPlaying(true);
-                setHasStartedPlayback(true);
-              }).catch(() => setIsPlaying(false));
+              el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
             }
             return;
           }
-          el.play()
-            .then(() => {
-              setIsPlaying(true);
-              setHasStartedPlayback(true);
-            })
-            .catch(() => setIsPlaying(false));
+          el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
         } catch (err: unknown) {
           failOnce((err as { code?: number; message?: string }) || {});
         }
@@ -714,23 +919,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           if (pendingSeekRef.current) {
             const { time, resumePlay } = pendingSeekRef.current;
             pendingSeekRef.current = null;
-            try {
-              el.currentTime = time;
-            } catch {}
+            try { el.currentTime = time; } catch {}
             if (resumePlay) {
-              el.play().then(() => {
-                setIsPlaying(true);
-                setHasStartedPlayback(true);
-              }).catch(() => setIsPlaying(false));
+              el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
             }
             return;
           }
-          el.play()
-            .then(() => {
-              setIsPlaying(true);
-              setHasStartedPlayback(true);
-            })
-            .catch(() => setIsPlaying(false));
+          el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
         });
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
@@ -761,12 +956,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       if (el.canPlayType('application/vnd.apple.mpegurl')) {
         el.src = activeStreamUrl;
         el.load();
-        el.play()
-          .then(() => {
-            setIsPlaying(true);
-            setHasStartedPlayback(true);
-          })
-          .catch(() => setIsPlaying(false));
+        el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
         return;
       }
 
@@ -774,45 +964,108 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       return;
     }
 
-    // Direct progressive video (MP4 / WebM / M4V / MOV / OGV)
     if (!pendingSeekRef.current) {
-      el.play()
-        .then(() => {
-          setIsPlaying(true);
-          setHasStartedPlayback(true);
-        })
-        .catch(() => setIsPlaying(false));
+      el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
     }
   }, [useNativePlayer, activeStreamUrl, rawCandidateUrl, isHlsStream, useShakaEngine, localDrmKey, useProxy, isPageCard, isExternalPlayer, media?.id, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Close quality menu on outside click
+  // Close settings menu on outside click
   useEffect(() => {
-    if (!showQualityMenu) return;
+    if (!showSettingsMenu) return;
     const onOutside = (e: MouseEvent) => {
-      if (qualityMenuRef.current && !qualityMenuRef.current.contains(e.target as Node)) {
-        setShowQualityMenu(false);
+      if (settingsMenuRef.current && !settingsMenuRef.current.contains(e.target as Node)) {
+        setShowSettingsMenu(false);
       }
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
-  }, [showQualityMenu]);
+  }, [showSettingsMenu]);
 
-  // Track fullscreen & cleanly unlock orientation on unmount
+  // Keyboard shortcuts
+  const togglePlay = useCallback(() => {
+    const el = media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
+    if (!el || isPageCard || isExternalPlayer) return;
+    revealControls();
+    if (el.paused) {
+      el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
+    } else {
+      el.pause();
+      setIsPlaying(false);
+    }
+  }, [media?.mediaType, isPageCard, isExternalPlayer, revealControls]);
+
+  const skipTime = useCallback(
+    (seconds: number) => {
+      const el = media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
+      if (!el) return;
+      revealControls();
+      const maxDur = el.duration || duration || 0;
+      const target = Math.max(0, Math.min(el.currentTime + seconds, maxDur));
+      el.currentTime = target;
+      setCurrentTime(target);
+      const hint = { side: (seconds < 0 ? 'left' : 'right') as 'left' | 'right', text: seconds < 0 ? '-10s' : '+10s' };
+      setSeekGestureHint(hint);
+      setTimeout(() => setSeekGestureHint((prev) => (prev === hint ? null : prev)), 650);
+    },
+    [media?.mediaType, duration, revealControls]
+  );
+
+  const toggleMute = useCallback(() => {
+    const el = media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
+    const nextMute = !isMuted;
+    setIsMuted(nextMute);
+    if (el) el.muted = nextMute;
+  }, [media?.mediaType, isMuted]);
+
+  const handleClose = useCallback(() => {
+    if (nativeSessionRef.current) {
+      void nativeSessionRef.current.cleanup();
+      nativeSessionRef.current = null;
+    }
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    if (shakaRef.current) {
+      void shakaRef.current.destroy().catch(() => {});
+      shakaRef.current = null;
+    }
+    void exitNativeFullscreen();
+    unlockNativeOrientation();
+    onClose();
+  }, [exitNativeFullscreen, unlockNativeOrientation, onClose]);
+
   useEffect(() => {
-    const onFsChange = () => {
-      const fs = Boolean(document.fullscreenElement);
-      setIsFullscreen(fs);
-      if (!fs && orientationMode !== 'auto') {
-        unlockNativeOrientation();
+    if (!media) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        void handleToggleFullscreen();
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        toggleMute();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        skipTime(-10);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        skipTime(10);
+      } else if (e.key === 'Escape') {
+        if (showSettingsMenu) setShowSettingsMenu(false);
+        else if (showDrmPanel) setShowDrmPanel(false);
+        else if (showQueue) setShowQueue(false);
+        else if (isFullscreen) void handleToggleFullscreen();
+        else handleClose();
       }
     };
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFsChange);
-      if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
-      unlockNativeOrientation();
-    };
-  }, [orientationMode, unlockNativeOrientation]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [media, togglePlay, handleToggleFullscreen, toggleMute, skipTime, showSettingsMenu, showDrmPanel, showQueue, isFullscreen, handleClose]);
 
   if (!media) return null;
 
@@ -821,8 +1074,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const safeSourceUrl = getSafeMediaUrl(media.detailPageUrl || media.sourceUrl);
   const safeExternalPlayerUrl = getSafeMediaUrl(media.streamUrl);
   const isVideo = media.mediaType === 'video';
-  const isRotatedSideways = rotationDeg === 90 || rotationDeg === 270;
   const activeQualityBadge = activeQualityOption?.shortLabel || media.qualityLabel || media.resolution || 'Auto';
+  const rotatedStageStyle = getRotatedLandscapeStageStyle(isRotatedLandscape);
 
   const handleManualRetry = () => {
     setCandidateIdx(0);
@@ -851,22 +1104,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   };
 
-  const togglePlay = () => {
-    const el = getActiveMediaEl();
-    if (!el || isPageCard || isExternalPlayer) return;
-    if (el.paused) {
-      el.play()
-        .then(() => {
-          setIsPlaying(true);
-          setHasStartedPlayback(true);
-        })
-        .catch(() => setIsPlaying(false));
-    } else {
-      el.pause();
-      setIsPlaying(false);
-    }
-  };
-
   const handleTimeUpdate = () => {
     const el = getActiveMediaEl();
     if (el) {
@@ -891,18 +1128,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         setCurrentTime(el.currentTime);
       } catch {}
       if (resumePlay) {
-        el.play()
-          .then(() => {
-            setIsPlaying(true);
-            setHasStartedPlayback(true);
-          })
-          .catch(() => setIsPlaying(false));
+        el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
       }
     }
   };
 
   const handleVideoElementError = () => {
-    if ((useShakaEngine && shakaRef.current) || (isHlsStream && hlsRef.current)) return; // Handled by Shaka / HLS engine
+    if ((useShakaEngine && shakaRef.current) || (isHlsStream && hlsRef.current)) return;
     const el = videoRef.current;
     const errCode = el?.error?.code;
     const msg =
@@ -918,11 +1150,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     triggerPlaybackRecovery('Audio stream could not be loaded from the remote server.');
   };
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const time = parseFloat(e.target.value);
-    setCurrentTime(time);
+  const seekByPointerClientCoords = (clientX: number, clientY: number) => {
+    const bar = progressBarRef.current;
     const el = getActiveMediaEl();
-    if (el) el.currentTime = time;
+    if (!bar || !el) return;
+    const rect = bar.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    // When container is rotated 90° clockwise, visual left-to-right maps to top-to-bottom in viewport coordinates
+    const ratio = isRotatedLandscape
+      ? (clientY - rect.top) / rect.height
+      : (clientX - rect.left) / rect.width;
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const maxDur = el.duration || duration || 0;
+    if (maxDur > 0) {
+      const nextTime = clamped * maxDur;
+      el.currentTime = nextTime;
+      setCurrentTime(nextTime);
+    }
   };
 
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -936,37 +1181,32 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   };
 
-  const toggleMute = () => {
-    const el = getActiveMediaEl();
-    const nextMute = !isMuted;
-    setIsMuted(nextMute);
-    if (el) el.muted = nextMute;
-  };
-
-  const skipTime = (seconds: number) => {
-    const el = getActiveMediaEl();
-    if (el) {
-      const target = Math.max(0, Math.min(el.currentTime + seconds, duration || 0));
-      el.currentTime = target;
-      setCurrentTime(target);
+  const handleVideoStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isControlsLocked) {
+      setShowControls(true);
+      scheduleHideControls(true);
+      return;
     }
-  };
+    const rect = e.currentTarget.getBoundingClientRect();
+    const clickRatio = isRotatedLandscape
+      ? (e.clientY - rect.top) / Math.max(1, rect.height)
+      : (e.clientX - rect.left) / Math.max(1, rect.width);
+    const side: 'left' | 'center' | 'right' = clickRatio < 0.3 ? 'left' : clickRatio > 0.7 ? 'right' : 'center';
+    const now = Date.now();
 
-  const toggleFullscreen = () => {
-    const container = containerRef.current;
-    if (!container) return;
-    if (!document.fullscreenElement) {
-      container.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
+    if (now - lastTapRef.current.time < 280 && lastTapRef.current.side === side && side !== 'center') {
+      skipTime(side === 'left' ? -10 : 10);
+      lastTapRef.current = { time: 0, side: 'center' };
+      return;
     }
-  };
 
-  const formatSeconds = (sec: number) => {
-    if (!Number.isFinite(sec) || sec < 0) return '0:00';
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
-    return `${m}:${s < 10 ? '0' : ''}${s}`;
+    lastTapRef.current = { time: now, side };
+    setShowSettingsMenu(false);
+    setShowControls((prev) => {
+      const next = !prev;
+      if (next) scheduleHideControls(isPlaying);
+      return next;
+    });
   };
 
   const handleCopyLink = () => {
@@ -976,9 +1216,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       ?.writeText(target)
       .then(() => {
         setCopiedLink(true);
+        flashToast('Stream link copied');
         setTimeout(() => setCopiedLink(false), 2000);
       })
       .catch(() => setCopiedLink(false));
+  };
+
+  const formatSeconds = (sec: number) => {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    if (h > 0) return `${h}:${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
   const handleApplyDrmSettings = (e: React.FormEvent) => {
@@ -1029,7 +1279,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setPlaybackErrorMsg(null);
     setPlaybackStatus('loading');
     setRetryNonce((n) => n + 1);
-    flashOrientationNotice(nextDrm ? 'DRM settings applied' : 'DRM cleared');
+    flashToast(nextDrm ? 'DRM settings applied' : 'DRM cleared');
   };
 
   const handleClearDrmSettings = () => {
@@ -1048,29 +1298,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setShowDrmPanel(false);
     setPlaybackErrorMsg(null);
     setRetryNonce((n) => n + 1);
-    flashOrientationNotice('DRM settings cleared');
+    flashToast('DRM settings cleared');
   };
 
-  const handleClose = () => {
-    if (nativeSessionRef.current) {
-      void nativeSessionRef.current.cleanup();
-      nativeSessionRef.current = null;
-    }
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
-    if (shakaRef.current) {
-      void shakaRef.current.destroy().catch(() => {});
-      shakaRef.current = null;
-    }
-    unlockNativeOrientation();
-    onClose();
-  };
+  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  const controlsVisible =
+    showControls || !isPlaying || playbackStatus === 'loading' || playbackStatus === 'retrying' || playbackStatus === 'error' || showSettingsMenu;
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#070b14]/95 backdrop-blur-xl flex items-center justify-center p-0 sm:p-4 lg:p-6"
+      className={`fixed inset-0 z-50 bg-[#050810]/95 backdrop-blur-xl flex items-center justify-center ${
+        isFullscreen ? 'p-0' : 'p-0 sm:p-4 lg:p-6'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label={`Playing ${media.title}`}
@@ -1078,134 +1317,56 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       <div
         ref={containerRef}
         id="player-container"
-        className={`relative w-full bg-[#090f1d] sm:rounded-2xl border-0 sm:border border-white/10 shadow-2xl overflow-hidden flex flex-col transition-all duration-200 ${
-          showDrmPanel || showQueue ? 'min-h-[78dvh] sm:min-h-0 ' : ''
-        }${
-          orientationMode === 'portrait' && !isFullscreen
-            ? 'max-w-[440px] max-h-[96dvh]'
-            : 'max-w-6xl max-h-[100dvh] sm:max-h-[94dvh]'
+        style={rotatedStageStyle}
+        onMouseMove={() => revealControls()}
+        className={`relative bg-[#090f1d] overflow-hidden flex flex-col transition-all duration-200 ${
+          isRotatedLandscape
+            ? 'rounded-none border-0 shadow-none'
+            : isFullscreen
+            ? 'w-screen h-[100dvh] rounded-none border-0 shadow-none'
+            : 'w-full max-w-5xl sm:rounded-2xl border-0 sm:border border-white/10 shadow-2xl max-h-[100dvh] sm:max-h-[94dvh]'
         }`}
-        onMouseMove={() => {
-          setShowControls(true);
-          if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
-          controlsTimeoutRef.current = setTimeout(() => setShowControls(false), 3500);
-        }}
       >
-        {/* Top Bar */}
-        <div className="shrink-0 z-30 px-3 sm:px-4 py-2.5 sm:py-3 bg-[#090f1d] border-b border-white/[0.08] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <h3 className="font-display text-white font-bold text-sm sm:text-base truncate">
-              {media.title}
-            </h3>
-            {media.episodeLabel && (
-              <span className="text-xs font-semibold text-[#6db5ff] shrink-0 tabular-nums">
-                {media.episodeLabel}
-              </span>
-            )}
-            <span className="hidden md:inline text-xs text-slate-400 shrink-0">
-              {media.siteCategory || media.category}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {isVideo && !isPageCard && !isExternalPlayer && isNativeAndroid && !hasDrmLock && (
-              <button
-                type="button"
-                onClick={() => handleSwitchPlayerEngine(useNativePlayer ? 'web' : 'native')}
-                className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
-                  useNativePlayer
-                    ? 'bg-[#1d7bf5] text-white'
-                    : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
-                }`}
-                title={useNativePlayer ? 'Switch to in-app Web Player' : 'Play with Native Android ExoPlayer'}
-                aria-label={useNativePlayer ? 'Switch to Web Player' : 'Switch to Native Player'}
-              >
-                <Tv className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{useNativePlayer ? 'Native' : 'Web'}</span>
-              </button>
-            )}
-            {isVideo && !isPageCard && !isExternalPlayer && (
-              <button
-                type="button"
-                onClick={() => {
-                  setShowQueue(false);
-                  setShowDrmPanel((prev) => !prev);
-                }}
-                className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
-                  showDrmPanel || hasDrmConfiguration(localDrm) || isDashStream
-                    ? 'bg-[#1d7bf5] text-white'
-                    : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
-                }`}
-                title="Configure Widevine / PlayReady / ClearKey DRM"
-                aria-label="DRM settings"
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{drmBadgeText || 'DRM'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={handleCopyLink}
-              disabled={!rawCandidateUrl && !safeExternalPlayerUrl}
-              className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
-              title="Copy stream URL"
-              aria-label="Copy stream link"
-            >
-              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Share2 className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{copiedLink ? 'Copied' : 'Share'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowDrmPanel(false);
-                setShowQueue((prev) => !prev);
-              }}
-              className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
-                showQueue ? 'bg-[#1d7bf5] text-white' : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
-              }`}
-              title={seriesContext.isSeries ? 'Toggle Episodes' : 'Toggle Up Next Queue'}
-              aria-label="Toggle playback queue"
-            >
-              {seriesContext.isSeries ? <Layers className="w-3.5 h-3.5" /> : <ListMusic className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">
-                {seriesContext.isSeries ? `Episodes (${seriesContext.episodes.length})` : 'Up Next'}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={handleClose}
-              className="w-8 h-8 rounded-full bg-white/[0.06] hover:bg-white/[0.15] text-slate-200 hover:text-white flex items-center justify-center transition cursor-pointer"
-              aria-label="Close player"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* Video / Audio Canvas */}
+        {/* Main Unified Cinema Stage */}
         <div
-          className={`relative flex-1 bg-black flex items-center justify-center overflow-hidden ${
-            orientationMode === 'portrait'
-              ? 'aspect-[9/16] max-h-[68vh] mx-auto w-full'
-              : 'min-h-[240px] sm:min-h-[380px] lg:min-h-[460px]'
+          className={`relative bg-black flex items-center justify-center overflow-hidden select-none ${
+            isFullscreen
+              ? 'flex-1 w-full h-full'
+              : 'w-full aspect-video min-h-[230px] sm:min-h-[380px] max-h-[76dvh]'
           }`}
         >
           {isResolving || isRefreshingLink ? (
             <div className="flex flex-col items-center justify-center gap-3 p-8 text-center">
               <Loader2 className="w-9 h-9 text-[#3b9eff] animate-spin" />
               <div className="space-y-1">
-                <p className="text-sm font-semibold text-white">Finding playable video stream...</p>
-                <p className="text-xs text-slate-400">Checking MP4, HLS (.m3u8), MKV, and mirror links safely</p>
+                <p className="text-sm font-semibold text-white">Finding playable stream...</p>
+                <p className="text-xs text-slate-400">Checking MP4, HLS, MKV, and mirror links</p>
               </div>
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Close player"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           ) : useNativePlayer ? (
             <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Close player"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
               {safePosterUrl && (
                 <img
                   src={safePosterUrl}
                   alt={media.title}
                   referrerPolicy="no-referrer"
-                  className="w-52 h-32 object-cover rounded-xl border border-white/10 shadow-lg opacity-85"
+                  className="w-48 h-28 object-cover rounded-xl border border-white/10 shadow-lg opacity-85"
                 />
               )}
               <div className="space-y-1 max-w-md">
@@ -1213,19 +1374,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   <Tv className="w-4 h-4 text-[#6db5ff]" />
                   <span>
                     {nativeStatus === 'launching'
-                      ? 'Opening Native Android ExoPlayer...'
+                      ? 'Opening Native Player...'
                       : nativeStatus === 'active'
-                      ? 'Playing in Native Android ExoPlayer'
+                      ? 'Playing in Native ExoPlayer'
                       : nativeStatus === 'ended'
-                      ? 'Episode playback finished'
+                      ? 'Episode finished'
                       : nativeStatus === 'error'
-                      ? 'Native ExoPlayer could not open stream'
-                      : 'Native Android ExoPlayer Ready'}
+                      ? 'Native player error'
+                      : 'Native Player Ready'}
                   </span>
                 </p>
                 <p className="text-xs text-slate-400">
-                  {nativeErrorMsg ||
-                    'Hardware-accelerated Android video engine supports MP4, MKV, TS, AVI, FLV, and HLS with PiP.'}
+                  {nativeErrorMsg || 'Hardware-accelerated player with auto-rotate & fullscreen controls.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1235,52 +1395,36 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   className="h-9 px-4 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5 fill-white" />
-                  <span>{nativeStatus === 'active' ? 'Relaunch Native Player' : 'Play in Native Player'}</span>
+                  <span>Play in Native Player</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSwitchPlayerEngine('web')}
                   className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 text-xs font-semibold transition cursor-pointer"
                 >
-                  Switch to Web Player
+                  Use Web Player
                 </button>
                 {externalIntentUrl && (
                   <a
                     href={externalIntentUrl}
                     className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 transition"
                   >
-                    <span>External App</span>
+                    <span>VLC / MX</span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
               </div>
-              {(seriesContext.prevEpisode || seriesContext.nextEpisode) && (
-                <div className="flex items-center gap-2 pt-1">
-                  {seriesContext.prevEpisode && (
-                    <button
-                      type="button"
-                      onClick={() => onSelectFromPlaylist(seriesContext.prevEpisode!)}
-                      className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <SkipBack className="w-3.5 h-3.5" />
-                      <span>{seriesContext.prevEpisode.episodeLabel || 'Prev Episode'}</span>
-                    </button>
-                  )}
-                  {seriesContext.nextEpisode && (
-                    <button
-                      type="button"
-                      onClick={() => onSelectFromPlaylist(seriesContext.nextEpisode!)}
-                      className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <span>{seriesContext.nextEpisode.episodeLabel || 'Next Episode'}</span>
-                      <SkipForward className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              )}
             </div>
           ) : isExternalPlayer ? (
             <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Close player"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
               {safePosterUrl && (
                 <img
                   src={safePosterUrl}
@@ -1292,7 +1436,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               <div className="space-y-1 max-w-md">
                 <p className="text-sm font-semibold text-white">External Online Player</p>
                 <p className="text-xs text-slate-400">
-                  This video uses an embedded player hosted externally ({media.artistOrCreator || 'external player'}).
+                  Hosted externally ({media.artistOrCreator || 'external embed'}).
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -1320,6 +1464,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </div>
           ) : isPageCard ? (
             <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Close player"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
               {safePosterUrl && (
                 <img
                   src={safePosterUrl}
@@ -1331,7 +1483,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               <div className="space-y-1 max-w-md">
                 <p className="text-sm font-semibold text-white">Direct stream link not found yet</p>
                 <p className="text-xs text-slate-400">
-                  {playbackErrorMsg || 'This website protects or loads its video URL dynamically via JavaScript.'}
+                  {playbackErrorMsg || 'This page loads its video URL dynamically.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -1358,7 +1510,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               </div>
             </div>
           ) : !isVideo ? (
-            <div className="w-full h-full flex flex-col items-center justify-center p-6 bg-gradient-to-b from-[#0f1829] to-[#070b14] text-center space-y-5">
+            <div className="relative w-full h-full flex flex-col items-center justify-center p-6 bg-gradient-to-b from-[#0f1829] to-[#070b14] text-center space-y-5">
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Close player"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
               {safeThumbUrl ? (
                 <div className={`w-32 h-32 sm:w-44 sm:h-44 rounded-2xl overflow-hidden shadow-2xl border border-white/10 ${isPlaying ? 'animate-pulse' : ''}`}>
                   <img src={safeThumbUrl} alt={media.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
@@ -1377,6 +1537,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   ref={audioRef}
                   key={`${activeStreamUrl}-${retryNonce}`}
                   src={activeStreamUrl}
+                  controls
                   playsInline
                   onCanPlay={() => setPlaybackStatus('ready')}
                   onPlay={() => setIsPlaying(true)}
@@ -1384,6 +1545,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   onTimeUpdate={handleTimeUpdate}
                   onEnded={() => setIsPlaying(false)}
                   onError={handleAudioElementError}
+                  className="w-full max-w-md"
                 />
               ) : (
                 <p className="text-xs text-amber-300">Stream URL unavailable or blocked.</p>
@@ -1401,7 +1563,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 poster={safePosterUrl || undefined}
                 playsInline
                 preload="metadata"
-                onClick={togglePlay}
                 onLoadStart={() => setPlaybackStatus((prev) => (prev === 'retrying' ? 'retrying' : 'loading'))}
                 onWaiting={() => setPlaybackStatus('loading')}
                 onCanPlay={() => {
@@ -1417,50 +1578,564 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 }}
                 onPause={() => setIsPlaying(false)}
                 onTimeUpdate={handleTimeUpdate}
-                onEnded={() => setIsPlaying(false)}
-                onError={handleVideoElementError}
-                style={{
-                  transform:
-                    rotationDeg !== 0
-                      ? `rotate(${rotationDeg}deg) ${isRotatedSideways ? 'scale(0.62)' : ''}`
-                      : undefined,
+                onEnded={() => {
+                  setIsPlaying(false);
+                  if (seriesContext.nextEpisode) {
+                    onSelectFromPlaylist(seriesContext.nextEpisode);
+                  }
                 }}
-                className="w-full h-full max-h-[64vh] object-contain cursor-pointer transition-transform duration-300"
+                onError={handleVideoElementError}
+                className={`w-full h-full ${videoFit === 'cover' ? 'object-cover' : 'object-contain'}`}
               />
 
-              {/* Loading / Proxy-Recovery Indicator */}
+              {/* Single-tap toggle / double-tap seek layer */}
+              {playbackStatus !== 'error' && (
+                <div
+                  onClick={handleVideoStageClick}
+                  className="absolute inset-0 z-10 cursor-pointer"
+                />
+              )}
+
+              {/* Double-tap visual hint (-10s / +10s) */}
+              {seekGestureHint && (
+                <div
+                  className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 px-4 py-2 rounded-full bg-black/75 border border-white/15 text-sm font-bold text-white tabular-nums ${
+                    seekGestureHint.side === 'left' ? 'left-8' : 'right-8'
+                  }`}
+                >
+                  {seekGestureHint.text}
+                </div>
+              )}
+
+              {/* Loading Spinner */}
               {(playbackStatus === 'loading' || playbackStatus === 'retrying') && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45">
+                <div className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center bg-black/40">
                   <div className="px-4 py-2.5 rounded-xl bg-[#090f1d]/90 border border-white/10 flex items-center gap-2.5 text-xs font-medium text-white">
                     <Loader2 className="w-4 h-4 text-[#3b9eff] animate-spin" />
                     <span>
-                      {playbackStatus === 'retrying'
-                        ? 'Reconnecting via proxy / mirror...'
-                        : 'Loading video stream...'}
+                      {playbackStatus === 'retrying' ? 'Reconnecting stream...' : 'Loading video...'}
                     </span>
                   </div>
                 </div>
               )}
 
-              {/* Honest Error Recovery Overlay (never a silent dead black box) */}
-              {playbackStatus === 'error' && (
+              {/* Quiet Toast */}
+              {toastMsg && playbackStatus !== 'error' && (
+                <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-black/75 border border-white/15 text-xs font-medium text-white whitespace-nowrap">
+                  {toastMsg}
+                </div>
+              )}
+
+              {/* Screen Lock Minimal Unlock Chip */}
+              {isControlsLocked && playbackStatus !== 'error' && (
                 <div
-                  className={`absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-[#070b14]/92 space-y-4 ${
-                    showDrmPanel ? 'sm:pr-96' : showQueue ? 'sm:pr-80' : ''
+                  className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 transition-opacity duration-200 ${
+                    showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
                   }`}
                 >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsControlsLocked(false);
+                      revealControls();
+                    }}
+                    className="h-9 px-3.5 rounded-full bg-black/80 border border-white/20 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-[#6db5ff]" />
+                    <span>Screen Locked · Tap to Unlock</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Clean Auto-Hiding Cinema Overlay Controls (Top + Center + Bottom) */}
+              {!isControlsLocked && playbackStatus !== 'error' && (
+                <div
+                  className={`absolute inset-0 z-20 pointer-events-none flex flex-col justify-between transition-opacity duration-200 ${
+                    controlsVisible ? 'opacity-100' : 'opacity-0'
+                  }`}
+                >
+                  {/* Top Overlay Header */}
+                  <div
+                    className={`bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3 sm:px-4 pt-3 pb-6 flex items-center justify-between gap-2 ${
+                      controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isFullscreen && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleFullscreen();
+                          }}
+                          aria-label="Exit fullscreen"
+                          className="w-9 h-9 rounded-full bg-black/45 hover:bg-black/75 text-white flex items-center justify-center shrink-0 cursor-pointer transition"
+                        >
+                          <Minimize2 className="w-4 h-4" />
+                        </button>
+                      )}
+                      <div className="min-w-0">
+                        <h3 className="font-display text-white font-bold text-sm sm:text-base truncate leading-tight">
+                          {media.title}
+                        </h3>
+                        {(media.episodeLabel || media.siteCategory || media.category) && (
+                          <p className="text-[11px] text-slate-300 truncate tabular-nums">
+                            {[media.episodeLabel, media.siteCategory || media.category].filter(Boolean).join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isFullscreen && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIsControlsLocked(true);
+                            setShowControls(true);
+                          }}
+                          title="Lock screen controls"
+                          aria-label="Lock screen controls"
+                          className="w-9 h-9 rounded-full bg-black/45 hover:bg-black/75 text-slate-200 hover:text-white flex items-center justify-center cursor-pointer transition"
+                        >
+                          <Unlock className="w-4 h-4" />
+                        </button>
+                      )}
+
+                      {(seriesContext.isSeries || playlist.length > 1) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowSettingsMenu(false);
+                            setShowDrmPanel(false);
+                            setShowQueue((prev) => !prev);
+                          }}
+                          title={seriesContext.isSeries ? 'Episodes' : 'Up Next'}
+                          aria-label="Toggle episodes list"
+                          className={`h-9 px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                            showQueue ? 'bg-[#1d7bf5] text-white' : 'bg-black/45 hover:bg-black/75 text-white'
+                          }`}
+                        >
+                          {seriesContext.isSeries ? <Layers className="w-3.5 h-3.5" /> : <ListMusic className="w-3.5 h-3.5" />}
+                          <span className="hidden sm:inline">
+                            {seriesContext.isSeries ? `Episodes (${seriesContext.episodes.length})` : 'Queue'}
+                          </span>
+                        </button>
+                      )}
+
+                      {/* Unified Settings Popover Trigger */}
+                      <div className="relative" ref={settingsMenuRef}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowQueue(false);
+                            setShowSettingsMenu((prev) => !prev);
+                          }}
+                          aria-label="Player settings"
+                          aria-expanded={showSettingsMenu}
+                          className={`h-9 px-2.5 sm:px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                            showSettingsMenu ? 'bg-[#1d7bf5] text-white' : 'bg-black/45 hover:bg-black/75 text-white'
+                          }`}
+                        >
+                          <Settings className="w-4 h-4" />
+                          {activeQualityBadge !== 'Auto' && (
+                            <span className="hidden sm:inline tabular-nums">{activeQualityBadge}</span>
+                          )}
+                        </button>
+
+                        {showSettingsMenu && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className={`absolute right-0 top-11 w-72 overflow-y-auto rounded-2xl bg-[#0d1422]/95 backdrop-blur-xl border border-white/15 shadow-2xl p-3 space-y-3 z-50 text-xs ${
+                              isRotatedLandscape ? 'max-h-[calc(100vw-4.5rem)]' : 'max-h-[72dvh]'
+                            }`}
+                          >
+                            {/* Quality */}
+                            {qualityOptions.length > 0 && (
+                              <div className="space-y-1.5">
+                                <p className="text-[11px] font-semibold text-slate-400">Quality</p>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {qualityOptions.map((opt) => {
+                                    const selected = activeQualityOption?.tier === opt.tier;
+                                    return (
+                                      <button
+                                        key={opt.tier}
+                                        type="button"
+                                        onClick={() => handleSelectQuality(opt)}
+                                        className={`h-8 px-2 rounded-lg text-[11px] font-semibold truncate transition cursor-pointer ${
+                                          selected
+                                            ? 'bg-[#1d7bf5] text-white'
+                                            : opt.available
+                                            ? 'bg-white/[0.08] hover:bg-white/[0.15] text-slate-200'
+                                            : 'bg-white/[0.03] text-slate-500'
+                                        }`}
+                                      >
+                                        {opt.shortLabel}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Playback Speed */}
+                            <div className="space-y-1.5 border-t border-white/[0.08] pt-2.5">
+                              <p className="text-[11px] font-semibold text-slate-400">Playback Speed</p>
+                              <div className="grid grid-cols-6 gap-1">
+                                {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
+                                  <button
+                                    key={rate}
+                                    type="button"
+                                    onClick={() => {
+                                      setPlaybackRate(rate);
+                                      flashToast(`Speed: ${rate}x`);
+                                    }}
+                                    className={`h-7 rounded-md text-[11px] font-semibold tabular-nums transition cursor-pointer ${
+                                      playbackRate === rate
+                                        ? 'bg-[#1d7bf5] text-white'
+                                        : 'bg-white/[0.08] hover:bg-white/[0.15] text-slate-200'
+                                    }`}
+                                  >
+                                    {rate}x
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* Screen & Rotation */}
+                            <div className="space-y-1.5 border-t border-white/[0.08] pt-2.5">
+                              <p className="text-[11px] font-semibold text-slate-400">Screen &amp; Rotation</p>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = !autoRotateEnabled;
+                                    setAutoRotateEnabled(next);
+                                    saveStoredAutoRotate(next);
+                                    flashToast(`Auto-Rotate ${next ? 'On' : 'Off'}`);
+                                  }}
+                                  className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold flex items-center justify-between cursor-pointer ${
+                                    autoRotateEnabled
+                                      ? 'bg-[#1d7bf5]/20 border border-[#1d7bf5]/60 text-white'
+                                      : 'bg-white/[0.06] border border-white/10 text-slate-300'
+                                  }`}
+                                >
+                                  <span>Auto-Rotate</span>
+                                  <span>{autoRotateEnabled ? 'On' : 'Off'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next: VideoFitMode = videoFit === 'contain' ? 'cover' : 'contain';
+                                    setVideoFit(next);
+                                    saveStoredVideoFit(next);
+                                    flashToast(next === 'cover' ? 'Fill Screen' : 'Fit Video');
+                                  }}
+                                  className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-200 flex items-center justify-between cursor-pointer"
+                                >
+                                  <span>Zoom</span>
+                                  <span>{videoFit === 'cover' ? 'Fill' : 'Fit'}</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Extra Tools */}
+                            <div className="space-y-1 border-t border-white/[0.08] pt-2.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowSettingsMenu(false);
+                                  setShowDrmPanel(true);
+                                }}
+                                className="w-full h-8 px-2.5 rounded-lg hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-2">
+                                  <KeyRound className="w-3.5 h-3.5 text-[#6db5ff]" />
+                                  <span>DRM &amp; License</span>
+                                </span>
+                                <span className="text-[11px] text-slate-400">{drmBadgeText || 'Off'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleCopyLink}
+                                className="w-full h-8 px-2.5 rounded-lg hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-2">
+                                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Share2 className="w-3.5 h-3.5 text-[#6db5ff]" />}
+                                  <span>Copy Stream URL</span>
+                                </span>
+                              </button>
+                              {isNativeAndroid && !hasDrmLock && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPlayerEngine('native')}
+                                  className="w-full h-8 px-2.5 rounded-lg hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+                                >
+                                  <span className="inline-flex items-center gap-2">
+                                    <Tv className="w-3.5 h-3.5 text-[#6db5ff]" />
+                                    <span>Open in Native ExoPlayer</span>
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {!isFullscreen && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleClose();
+                          }}
+                          aria-label="Close player"
+                          className="w-9 h-9 rounded-full bg-black/45 hover:bg-black/75 text-white flex items-center justify-center cursor-pointer transition"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Center Clean Touch Playback Controls */}
+                  {playbackStatus !== 'loading' && playbackStatus !== 'retrying' && (
+                    <div
+                      className={`flex items-center justify-center gap-4 sm:gap-7 ${
+                        controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                      }`}
+                    >
+                      {seriesContext.prevEpisode && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectFromPlaylist(seriesContext.prevEpisode!);
+                          }}
+                          aria-label="Previous episode"
+                          title={seriesContext.prevEpisode.episodeLabel || 'Previous Episode'}
+                          className="w-10 h-10 rounded-full bg-black/55 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer transition"
+                        >
+                          <SkipBack className="w-4 h-4" />
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          skipTime(-10);
+                        }}
+                        aria-label="Rewind 10 seconds"
+                        className="w-11 h-11 rounded-full bg-black/55 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer transition"
+                      >
+                        <RotateCcw className="w-5 h-5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePlay();
+                        }}
+                        aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
+                        className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white flex items-center justify-center shadow-2xl cursor-pointer transition"
+                      >
+                        {isPlaying ? <Pause className="w-7 h-7 fill-white" /> : <Play className="w-7 h-7 fill-white ml-0.5" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          skipTime(10);
+                        }}
+                        aria-label="Forward 10 seconds"
+                        className="w-11 h-11 rounded-full bg-black/55 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer transition"
+                      >
+                        <RotateCw className="w-5 h-5" />
+                      </button>
+
+                      {seriesContext.nextEpisode && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectFromPlaylist(seriesContext.nextEpisode!);
+                          }}
+                          aria-label="Next episode"
+                          title={seriesContext.nextEpisode.episodeLabel || 'Next Episode'}
+                          className="w-10 h-10 rounded-full bg-black/55 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer transition"
+                        >
+                          <SkipForward className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Bottom Gradient Control Bar */}
+                  <div
+                    className={`bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3 sm:px-4 pb-3 pt-8 space-y-2 ${
+                      controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {/* Coordinate-safe custom seekbar (works smoothly in normal & 90° rotated landscape) */}
+                    <div className="space-y-1">
+                      <div
+                        ref={progressBarRef}
+                        role="slider"
+                        tabIndex={0}
+                        aria-label="Seek timeline"
+                        aria-valuemin={0}
+                        aria-valuemax={Math.round(duration || 100)}
+                        aria-valuenow={Math.round(currentTime)}
+                        onPointerDown={(e) => {
+                          isSeekingRef.current = true;
+                          (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+                          seekByPointerClientCoords(e.clientX, e.clientY);
+                        }}
+                        onPointerMove={(e) => {
+                          if (!isSeekingRef.current) return;
+                          seekByPointerClientCoords(e.clientX, e.clientY);
+                        }}
+                        onPointerUp={() => {
+                          isSeekingRef.current = false;
+                        }}
+                        onPointerCancel={() => {
+                          isSeekingRef.current = false;
+                        }}
+                        className="group/bar relative h-5 flex items-center cursor-pointer touch-none"
+                      >
+                        <div className="w-full h-1.5 group-hover/bar:h-2 rounded-full bg-white/25 overflow-hidden transition-all">
+                          <div
+                            className="h-full bg-[#1d7bf5] rounded-full"
+                            style={{ width: `${progressPercent}%` }}
+                          />
+                        </div>
+                        <div
+                          className="absolute w-3.5 h-3.5 rounded-full bg-white shadow-md -translate-x-1/2 pointer-events-none"
+                          style={{ left: `${progressPercent}%` }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-200 tabular-nums">
+                        {/* Left: Play + Time + Volume */}
+                        <div className="flex items-center gap-2 sm:gap-3">
+                          <button
+                            type="button"
+                            onClick={togglePlay}
+                            aria-label={isPlaying ? 'Pause' : 'Play'}
+                            className="hidden sm:inline-flex p-1.5 rounded-lg hover:bg-white/10 text-white cursor-pointer"
+                          >
+                            {isPlaying ? <Pause className="w-4 h-4 fill-white" /> : <Play className="w-4 h-4 fill-white" />}
+                          </button>
+
+                          <span className="text-[11px] sm:text-xs font-medium text-slate-100">
+                            {formatSeconds(currentTime)} <span className="text-slate-400">/ {formatSeconds(duration)}</span>
+                          </span>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={toggleMute}
+                              aria-label={isMuted ? 'Unmute' : 'Mute'}
+                              className="p-1.5 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white cursor-pointer"
+                            >
+                              {isMuted || volume === 0 ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4" />}
+                            </button>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={isMuted ? 0 : volume}
+                              onChange={handleVolumeChange}
+                              aria-label="Volume"
+                              className="hidden md:block w-20 h-1 bg-white/25 rounded-lg appearance-none cursor-pointer accent-[#1d7bf5]"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Right: Fit/Fill + Rotate + Fullscreen */}
+                        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next: VideoFitMode = videoFit === 'contain' ? 'cover' : 'contain';
+                              setVideoFit(next);
+                              saveStoredVideoFit(next);
+                              flashToast(next === 'cover' ? 'Fill Screen' : 'Fit Video');
+                            }}
+                            title={videoFit === 'cover' ? 'Fit video to frame' : 'Fill screen (crop bars)'}
+                            aria-label={videoFit === 'cover' ? 'Fit video' : 'Fill screen'}
+                            className="h-8 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition"
+                          >
+                            <Expand className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">{videoFit === 'cover' ? 'Fill' : 'Fit'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleRotate()}
+                            title={isRotatedLandscape || isOrientationLockedNative ? 'Switch back to Portrait' : 'Rotate to Landscape'}
+                            aria-label="Rotate screen"
+                            className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition ${
+                              isRotatedLandscape || isOrientationLockedNative
+                                ? 'bg-[#1d7bf5] text-white'
+                                : 'bg-white/10 hover:bg-white/20 text-white'
+                            }`}
+                          >
+                            <RotateCw className="w-3.5 h-3.5" />
+                            <span>{isRotatedLandscape || isOrientationLockedNative ? 'Portrait' : 'Rotate'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleFullscreen()}
+                            title={isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'}
+                            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                            className={`h-8 px-2.5 sm:px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                              isFullscreen && !isRotatedLandscape && !isOrientationLockedNative
+                                ? 'bg-[#1d7bf5] text-white'
+                                : 'bg-white/15 hover:bg-[#1d7bf5] text-white'
+                            }`}
+                          >
+                            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                            <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Honest Error Recovery Overlay */}
+              {playbackStatus === 'error' && (
+                <div className="absolute inset-0 z-[25] flex flex-col items-center justify-center p-6 text-center bg-[#070b14]/94 space-y-4">
+                  <button
+                    type="button"
+                    onClick={handleClose}
+                    aria-label="Close player"
+                    className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                   <div className="w-11 h-11 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
                     <AlertTriangle className="w-5 h-5 text-amber-300" />
                   </div>
                   <div className="space-y-1 max-w-md">
                     <p className="text-sm font-semibold text-white">
-                      {isUnsupportedFormatError
-                        ? 'Format not supported by Web browser'
-                        : 'Unable to play this video stream'}
+                      {isUnsupportedFormatError ? 'Format not supported by Web browser' : 'Unable to play this video stream'}
                     </p>
                     <p className="text-xs text-slate-400">
                       {isUnsupportedFormatError
-                        ? 'This video uses a container or codec (such as MKV, AVI, TS, or HEVC) that web browsers cannot decode natively. Use Native ExoPlayer or an external Android video player.'
+                        ? 'This format requires Native ExoPlayer or an external Android video player (VLC / MX Player).'
                         : playbackErrorMsg || 'The remote host blocked playback or returned an unsupported stream.'}
                     </p>
                   </div>
@@ -1479,9 +2154,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       <a
                         href={externalIntentUrl}
                         className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition ${
-                          !isNativeAndroid
-                            ? 'bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white'
-                            : 'bg-white/[0.08] hover:bg-white/[0.15] text-white'
+                          !isNativeAndroid ? 'bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white' : 'bg-white/[0.08] hover:bg-white/[0.15] text-white'
                         }`}
                       >
                         <span>Open in External App (VLC / MX)</span>
@@ -1509,17 +2182,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         Force Proxy
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowQueue(false);
-                        setShowDrmPanel(true);
-                      }}
-                      className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
-                    >
-                      <KeyRound className="w-3.5 h-3.5 text-[#6db5ff]" />
-                      Configure DRM
-                    </button>
                     {onRefreshMedia && safeSourceUrl && (
                       <button
                         type="button"
@@ -1529,56 +2191,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         Re-fetch Link
                       </button>
                     )}
-                    {safeSourceUrl && (
-                      <a
-                        href={safeSourceUrl}
-                        target="_blank"
-                        rel="noreferrer noopener"
-                        className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition"
-                      >
-                        Open Source <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    )}
                   </div>
-                </div>
-              )}
-
-              {/* Subtle floating orientation quick-toggle once video starts playing */}
-              {(isPlaying || hasStartedPlayback) && playbackStatus !== 'error' && (
-                <div
-                  className={`absolute top-3 right-3 z-20 flex items-center gap-1.5 transition-opacity duration-200 ${
-                    showControls ? 'opacity-100' : 'opacity-60 hover:opacity-100'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={handleCycleOrientation}
-                    aria-label={`Change orientation (current: ${orientationMode})`}
-                    className="h-8 px-2.5 rounded-lg bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/15 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {orientationMode === 'portrait' ? (
-                      <Smartphone className="w-3.5 h-3.5 text-[#6db5ff]" />
-                    ) : (
-                      <Monitor className="w-3.5 h-3.5 text-[#6db5ff]" />
-                    )}
-                    <span className="capitalize">{orientationMode}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleRotate90}
-                    aria-label="Rotate video 90 degrees"
-                    title="Rotate 90°"
-                    className="w-8 h-8 rounded-lg bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/15 text-white inline-flex items-center justify-center cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {/* Quiet transient feedback toast (Quality / Orientation / Proxy recovery) */}
-              {orientationNotice && playbackStatus !== 'error' && (
-                <div className="pointer-events-none absolute top-3 left-3 z-20 px-3 py-1.5 rounded-lg bg-black/75 backdrop-blur-md border border-white/10 text-xs font-medium text-white">
-                  {orientationNotice}
                 </div>
               )}
             </>
@@ -1587,280 +2200,68 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           )}
         </div>
 
-        {/* Control Bar (only when using in-app Web player) */}
-        {!isPageCard && !isExternalPlayer && !useNativePlayer && (
-          <div className={`shrink-0 p-3 sm:p-4 bg-[#090f1d] border-t border-white/[0.08] transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-90'}`}>
-          {/* Seek Bar */}
-          <div className="space-y-1">
-            <input
-              type="range"
-              min={0}
-              max={duration || 100}
-              step={0.1}
-              value={currentTime}
-              onChange={handleSeek}
-              aria-label="Seek timeline"
-              className="w-full h-1.5 bg-white/15 rounded-lg appearance-none cursor-pointer accent-[#1d7bf5]"
-            />
-            <div className="flex justify-between text-[11px] text-slate-400 tabular-nums">
-              <span>{formatSeconds(currentTime)}</span>
-              <span>{formatSeconds(duration)}</span>
-            </div>
-          </div>
-
-          {/* Primary Controls Row */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-            <div className="flex items-center gap-1 sm:gap-2">
-              {seriesContext.prevEpisode && (
-                <button
-                  type="button"
-                  onClick={() => onSelectFromPlaylist(seriesContext.prevEpisode!)}
-                  className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
-                  title={seriesContext.prevEpisode.episodeLabel || 'Previous Episode'}
-                  aria-label="Previous episode"
-                >
-                  <SkipBack className="w-4 h-4" />
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => skipTime(-10)}
-                className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
-                title="Rewind 10 seconds"
-                aria-label="Rewind 10 seconds"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={togglePlay}
-                className="w-10 h-10 rounded-full bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white flex items-center justify-center shadow-lg transition cursor-pointer shrink-0"
-                title={isPlaying ? 'Pause' : 'Play'}
-                aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
-              >
-                {isPlaying ? <Pause className="w-5 h-5 fill-white" /> : <Play className="w-5 h-5 fill-white ml-0.5" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => skipTime(10)}
-                className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
-                title="Forward 10 seconds"
-                aria-label="Forward 10 seconds"
-              >
-                <RotateCw className="w-4 h-4" />
-              </button>
-
-              {seriesContext.nextEpisode && (
-                <button
-                  type="button"
-                  onClick={() => onSelectFromPlaylist(seriesContext.nextEpisode!)}
-                  className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
-                  title={seriesContext.nextEpisode.episodeLabel || 'Next Episode'}
-                  aria-label="Next episode"
-                >
-                  <SkipForward className="w-4 h-4" />
-                </button>
-              )}
-
-              {/* Volume */}
-              <div className="flex items-center gap-1 ml-1 sm:ml-2">
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  aria-label={isMuted ? 'Unmute' : 'Mute'}
-                  className="p-1.5 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
-                >
-                  {isMuted || volume === 0 ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4" />}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={isMuted ? 0 : volume}
-                  onChange={handleVolumeChange}
-                  aria-label="Volume"
-                  className="hidden sm:block w-20 md:w-24 h-1.5 bg-white/15 rounded-lg appearance-none cursor-pointer accent-[#1d7bf5]"
-                />
-              </div>
-            </div>
-
-            {/* Right Controls: Quality (up to 4K) + Orientation + Speed + Fullscreen */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              {isVideo && qualityOptions.length > 0 && (
-                <div className="relative" ref={qualityMenuRef}>
-                  <button
-                    type="button"
-                    onClick={() => setShowQualityMenu((prev) => !prev)}
-                    aria-label="Select video quality"
-                    aria-expanded={showQualityMenu}
-                    className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer tabular-nums ${
-                      showQualityMenu
-                        ? 'bg-[#1d7bf5] border-[#1d7bf5] text-white'
-                        : 'bg-[#11192a] border-white/15 hover:border-white/30 text-slate-100'
-                    }`}
-                  >
-                    <Settings className="w-3.5 h-3.5" />
-                    <span>{activeQualityBadge}</span>
-                  </button>
-
-                  {showQualityMenu && (
-                    <div
-                      role="menu"
-                      aria-label="Video quality options"
-                      className="absolute right-0 bottom-10 w-60 rounded-xl bg-[#0d1422] border border-white/15 shadow-2xl p-1.5 z-40"
-                    >
-                      <div className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-400 border-b border-white/[0.07] mb-1">
-                        Quality (up to 4K UHD)
-                      </div>
-                      {qualityOptions.map((opt) => {
-                        const isSelected = activeQualityOption?.tier === opt.tier;
-                        const isPreferred = preferredQuality === opt.tier;
-                        return (
-                          <button
-                            key={opt.tier}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => handleSelectQuality(opt)}
-                            className={`w-full px-2.5 py-2 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
-                              isSelected
-                                ? 'bg-[#1d7bf5]/20 text-white font-semibold'
-                                : opt.available
-                                ? 'text-slate-200 hover:bg-white/[0.06]'
-                                : 'text-slate-500 hover:bg-white/[0.04]'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <span className="block truncate">{opt.label}</span>
-                              {!opt.available && (
-                                <span className="text-[10px] text-slate-500">
-                                  {isPreferred ? 'Preferred · Not in source' : 'Not in source'}
-                                </span>
-                              )}
-                            </div>
-                            <span className="shrink-0 flex items-center gap-1">
-                              {opt.tier === '2160p' && opt.available && (
-                                <span className="text-[10px] text-[#6db5ff] font-bold">UHD</span>
-                              )}
-                              {isSelected && <Check className="w-3.5 h-3.5 text-[#3b9eff]" />}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+        {/* Below-Player Area (Hidden in Fullscreen for 100% pure cinema viewing) */}
+        {!isFullscreen && (
+          <>
+            {seriesContext.isSeries && seriesContext.episodes.length >= 2 && (
+              <div className="shrink-0 bg-[#080d19] px-3 sm:px-4 py-2.5 border-t border-white/[0.07] space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-200 truncate">
+                    {seriesContext.seriesTitle} · Episodes
+                  </span>
+                  <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                    {seriesContext.currentIndex >= 0 ? seriesContext.currentIndex + 1 : 1} / {seriesContext.episodes.length}
+                  </span>
                 </div>
-              )}
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {seriesContext.episodes.map((ep) => {
+                    const isCurrent = ep.id === media.id || ep.streamUrl === media.streamUrl;
+                    return (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        onClick={() => onSelectFromPlaylist(ep)}
+                        className={`h-8 px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors cursor-pointer ${
+                          isCurrent
+                            ? 'bg-[#1d7bf5] text-white'
+                            : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+                        }`}
+                      >
+                        {ep.episodeLabel || (ep.episodeNumber !== undefined ? `Ep ${ep.episodeNumber}` : ep.title)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
-              {isVideo && (
-                <button
-                  type="button"
-                  onClick={handleCycleOrientation}
-                  aria-label={`Orientation mode: ${orientationMode}`}
-                  title="Switch orientation (Auto / Landscape / Portrait)"
-                  className="hidden sm:inline-flex h-8 px-2.5 rounded-lg bg-[#11192a] border border-white/15 hover:border-white/30 text-xs font-medium text-slate-200 items-center gap-1.5 transition cursor-pointer capitalize"
+            <div className="shrink-0 bg-[#070b14] px-3 sm:px-4 py-2 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="text-slate-200 font-medium">{media.artistOrCreator || media.sourceName || 'Verified Stream'}</span>
+                <span>· {(activeCandidate?.format || media.format).toUpperCase()}</span>
+                {activeQualityOption && <span>· {activeQualityOption.shortLabel}</span>}
+                {drmBadgeText && <span>· {drmBadgeText}</span>}
+                {useProxy && <span>· Proxied</span>}
+                {hasStartedPlayback && autoRotateEnabled && <span>· Auto-Rotate On</span>}
+              </div>
+
+              {safeSourceUrl && (
+                <a
+                  href={safeSourceUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="text-[#6db5ff] hover:text-white inline-flex items-center gap-1 shrink-0 transition-colors"
                 >
-                  {orientationMode === 'portrait' ? (
-                    <Smartphone className="w-3.5 h-3.5 text-[#6db5ff]" />
-                  ) : (
-                    <Monitor className="w-3.5 h-3.5 text-[#6db5ff]" />
-                  )}
-                  <span>{orientationMode}</span>
-                </button>
+                  Source <ExternalLink className="w-3.5 h-3.5" />
+                </a>
               )}
-
-              <select
-                value={playbackRate}
-                onChange={(e) => setPlaybackRate(parseFloat(e.target.value))}
-                aria-label="Playback speed"
-                className="h-8 bg-[#11192a] border border-white/15 rounded-lg px-2 text-xs text-slate-200 focus:outline-none focus:border-[#1d7bf5] cursor-pointer tabular-nums"
-              >
-                <option value={0.5}>0.5x</option>
-                <option value={0.75}>0.75x</option>
-                <option value={1}>1.0x</option>
-                <option value={1.25}>1.25x</option>
-                <option value={1.5}>1.5x</option>
-                <option value={2}>2.0x</option>
-              </select>
-
-              <button
-                type="button"
-                onClick={toggleFullscreen}
-                className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
-                title="Toggle Fullscreen"
-                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-              >
-                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
             </div>
-          </div>
-        </div>
+          </>
         )}
 
-        {/* Arranged Series Episodes Quick-Switch Strip */}
-        {seriesContext.isSeries && seriesContext.episodes.length >= 2 && (
-          <div className="shrink-0 bg-[#080d19] px-3 sm:px-4 py-2 border-t border-white/[0.07] space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-semibold text-slate-300 truncate">
-                {seriesContext.seriesTitle} · Episodes
-              </span>
-              <span className="text-slate-400 tabular-nums shrink-0">
-                {seriesContext.currentIndex >= 0 ? seriesContext.currentIndex + 1 : 1} / {seriesContext.episodes.length}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-              {seriesContext.episodes.map((ep) => {
-                const isCurrent = ep.id === media.id || ep.streamUrl === media.streamUrl;
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    onClick={() => onSelectFromPlaylist(ep)}
-                    className={`h-7 px-2.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors cursor-pointer ${
-                      isCurrent
-                        ? 'bg-[#1d7bf5] text-white'
-                        : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
-                    }`}
-                  >
-                    {ep.episodeLabel || (ep.episodeNumber !== undefined ? `Ep ${ep.episodeNumber}` : ep.title)}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Clean Unboxed Metadata Footer */}
-        <div className="shrink-0 bg-[#070b14] px-3 sm:px-4 py-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <span className="text-slate-200 font-medium">{media.artistOrCreator || media.sourceName || 'Verified Stream'}</span>
-            {media.views && <span>· {media.views}</span>}
-            <span>· {(activeCandidate?.format || media.format).toUpperCase()}</span>
-            {useNativePlayer && <span>· Native ExoPlayer</span>}
-            {!useNativePlayer && useShakaEngine && <span>· Shaka EME</span>}
-            {drmBadgeText && <span>· {drmBadgeText}</span>}
-            {useProxy && <span>· Proxied</span>}
-            {activeQualityOption && <span>· {activeQualityOption.shortLabel}</span>}
-          </div>
-
-          {safeSourceUrl && (
-            <a
-              href={safeSourceUrl}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="text-[#6db5ff] hover:text-white inline-flex items-center gap-1 shrink-0 transition-colors"
-            >
-              Source <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-          )}
-        </div>
-
-        {/* DRM License & Key Configuration Drawer (full modal height, clean sticky footer) */}
+        {/* DRM License Drawer */}
         {showDrmPanel && (
-          <div className="absolute right-0 top-[53px] sm:top-[57px] bottom-0 w-full sm:w-96 bg-[#090f1d] border-l border-white/10 z-40 flex flex-col shadow-2xl">
+          <div className="absolute right-0 top-0 bottom-0 w-full sm:w-96 bg-[#090f1d] border-l border-white/10 z-50 flex flex-col shadow-2xl">
             <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
               <h4 className="font-display font-bold text-sm text-white flex items-center gap-2">
                 <KeyRound className="w-4 h-4 text-[#6db5ff]" />
@@ -1878,7 +2279,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
             <form onSubmit={handleApplyDrmSettings} className="flex-1 min-h-0 flex flex-col text-xs">
               <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
-                {/* Real EME Hardware/Browser Capability Status */}
                 <div className="p-2.5 rounded-xl bg-[#11192a] border border-white/[0.08] space-y-1.5">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -1896,10 +2296,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     <span className={drmCaps?.clearkey ? 'text-emerald-300' : 'text-slate-500'}>
                       ClearKey {drmCaps?.clearkey ? 'On' : 'Off'}
                     </span>
-                    <span className="text-slate-600">·</span>
-                    <span className={drmCaps?.fairplay ? 'text-emerald-300' : 'text-slate-500'}>
-                      FairPlay {drmCaps?.fairplay ? 'On' : 'Off'}
-                    </span>
                   </div>
                 </div>
 
@@ -1914,10 +2310,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white focus:outline-none focus:border-[#1d7bf5]"
                   >
                     <option value="auto">Auto (Widevine / PlayReady)</option>
-                    <option value="widevine">Widevine (com.widevine.alpha)</option>
-                    <option value="playready">PlayReady (com.microsoft.playready)</option>
-                    <option value="clearkey">ClearKey (org.w3.clearkey)</option>
-                    <option value="fairplay">FairPlay (com.apple.fps.1_0)</option>
+                    <option value="widevine">Widevine</option>
+                    <option value="playready">PlayReady</option>
+                    <option value="clearkey">ClearKey</option>
+                    <option value="fairplay">FairPlay</option>
                   </select>
                 </div>
 
@@ -1931,7 +2327,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       rows={3}
                       value={drmClearKeyInput}
                       onChange={(e) => setDrmClearKeyInput(e.target.value)}
-                      placeholder={'eb676abbcb345e96bbcf616630f1a3da:100b6c20940f779a4589152b57d2dacb\n(or JSON {"kid":"key"})'}
+                      placeholder="kid:key or JSON"
                       className="w-full rounded-lg bg-[#070b14] border border-white/15 p-2.5 text-xs text-white placeholder:text-slate-500 font-mono focus:outline-none focus:border-[#1d7bf5]"
                     />
                   </div>
@@ -1966,32 +2362,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     </div>
 
                     <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <label htmlFor="drm-hdr-name" className="block text-[11px] font-semibold text-slate-300">
-                          Header Name (opt)
-                        </label>
-                        <input
-                          id="drm-hdr-name"
-                          type="text"
-                          value={drmHeaderNameInput}
-                          onChange={(e) => setDrmHeaderNameInput(e.target.value)}
-                          placeholder="Authorization"
-                          className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor="drm-hdr-val" className="block text-[11px] font-semibold text-slate-300">
-                          Header Value (opt)
-                        </label>
-                        <input
-                          id="drm-hdr-val"
-                          type="password"
-                          value={drmHeaderValueInput}
-                          onChange={(e) => setDrmHeaderValueInput(e.target.value)}
-                          placeholder="Bearer ..."
-                          className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
-                        />
-                      </div>
+                      <input
+                        type="text"
+                        value={drmHeaderNameInput}
+                        onChange={(e) => setDrmHeaderNameInput(e.target.value)}
+                        placeholder="Header name"
+                        aria-label="DRM Header Name"
+                        className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
+                      />
+                      <input
+                        type="password"
+                        value={drmHeaderValueInput}
+                        onChange={(e) => setDrmHeaderValueInput(e.target.value)}
+                        placeholder="Header value"
+                        aria-label="DRM Header Value"
+                        className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
+                      />
                     </div>
 
                     <label className="flex items-center gap-2 pt-1 text-slate-200 cursor-pointer">
@@ -2001,14 +2387,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         onChange={(e) => setDrmProxyToggle(e.target.checked)}
                         className="rounded border-white/20 bg-[#070b14] accent-[#1d7bf5]"
                       />
-                      <span>Route license challenge via secure server proxy</span>
+                      <span>Route license challenge via server proxy</span>
                     </label>
                   </>
                 )}
 
-                {drmFormError && (
-                  <p className="text-[11px] text-amber-300">{drmFormError}</p>
-                )}
+                {drmFormError && <p className="text-[11px] text-amber-300">{drmFormError}</p>}
               </div>
 
               <div className="shrink-0 p-3.5 border-t border-white/[0.08] bg-[#070b14] flex items-center gap-2">
@@ -2030,9 +2414,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Up Next / Series Episodes Drawer */}
+        {/* Episodes / Queue Slide-over Drawer */}
         {showQueue && (
-          <div className="absolute right-0 top-[53px] sm:top-[57px] bottom-0 w-full sm:w-80 bg-[#090f1d] border-l border-white/10 z-40 flex flex-col shadow-2xl">
+          <div className="absolute right-0 top-0 bottom-0 w-full sm:w-80 bg-[#090f1d] border-l border-white/10 z-50 flex flex-col shadow-2xl">
             <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
               <h4 className="font-display font-bold text-sm text-white flex items-center gap-2 min-w-0">
                 <span className="truncate">

@@ -6,6 +6,12 @@ import {
   selectInitialQualityOption,
   getNextOrientationMode,
   getNextRotationDeg,
+  isLandscapeViewport,
+  getRotatedLandscapeStageStyle,
+  loadStoredAutoRotate,
+  saveStoredAutoRotate,
+  loadStoredVideoFit,
+  saveStoredVideoFit,
 } from '../utils/playerOptions.ts';
 import { MediaItem } from '../types/index.ts';
 
@@ -80,4 +86,56 @@ test('orientation and rotation cycle helpers step through every mode cleanly', (
   assert.equal(getNextRotationDeg(90), 180);
   assert.equal(getNextRotationDeg(180), 270);
   assert.equal(getNextRotationDeg(270), 0);
+});
+
+test('isLandscapeViewport and getRotatedLandscapeStageStyle produce exact viewport geometry', () => {
+  assert.equal(isLandscapeViewport(844, 390), true);
+  assert.equal(isLandscapeViewport(390, 844), false);
+  assert.equal(isLandscapeViewport(800, 800), false);
+  assert.equal(isLandscapeViewport(0, 844), false);
+  assert.equal(isLandscapeViewport(NaN, 390), false);
+
+  assert.equal(getRotatedLandscapeStageStyle(false), undefined);
+  assert.deepEqual(getRotatedLandscapeStageStyle(true), {
+    position: 'fixed',
+    top: '50%',
+    left: '50%',
+    width: '100dvh',
+    height: '100vw',
+    transform: 'translate(-50%, -50%) rotate(90deg)',
+    zIndex: 90,
+  });
+});
+
+test('auto-rotate and video fit storage helpers persist values and fall back safely', () => {
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    },
+  });
+
+  try {
+    assert.equal(loadStoredAutoRotate(), true);
+    saveStoredAutoRotate(false);
+    assert.equal(loadStoredAutoRotate(), false);
+    saveStoredAutoRotate(true);
+    assert.equal(loadStoredAutoRotate(), true);
+
+    assert.equal(loadStoredVideoFit(), 'contain');
+    saveStoredVideoFit('cover');
+    assert.equal(loadStoredVideoFit(), 'cover');
+    store.set('securestream_video_fit_v1', 'invalid');
+    assert.equal(loadStoredVideoFit(), 'contain');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
 });

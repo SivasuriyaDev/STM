@@ -161,3 +161,78 @@ export function getNextRotationDeg(current: number): 0 | 90 | 180 | 270 {
   if (norm === 180) return 270;
   return 0;
 }
+
+export type VideoFitMode = 'contain' | 'cover';
+
+export const AUTO_ROTATE_STORAGE_KEY = 'securestream_auto_rotate_v1';
+export const VIDEO_FIT_STORAGE_KEY = 'securestream_video_fit_v1';
+
+export function loadStoredAutoRotate(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTO_ROTATE_STORAGE_KEY);
+    if (raw === 'false' || raw === '0') return false;
+    if (raw === 'true' || raw === '1') return true;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
+}
+
+export function saveStoredAutoRotate(enabled: boolean): void {
+  try {
+    localStorage.setItem(AUTO_ROTATE_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadStoredVideoFit(): VideoFitMode {
+  try {
+    const raw = localStorage.getItem(VIDEO_FIT_STORAGE_KEY);
+    if (raw === 'contain' || raw === 'cover') return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'contain';
+}
+
+export function saveStoredVideoFit(mode: VideoFitMode): void {
+  try {
+    localStorage.setItem(VIDEO_FIT_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function isLandscapeViewport(width: number, height: number): boolean {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false;
+  return width > height;
+}
+
+export interface RotatedStageStyle {
+  position: 'fixed';
+  top: string;
+  left: string;
+  width: string;
+  height: string;
+  transform: string;
+  zIndex: number;
+}
+
+/**
+ * Returns full-viewport 90°-rotated container geometry so mobile users in portrait-locked browsers/WebViews
+ * still get true horizontal edge-to-edge video playback with aligned overlay controls.
+ */
+export function getRotatedLandscapeStageStyle(active: boolean): RotatedStageStyle | undefined {
+  if (!active) return undefined;
+  return {
+    position: 'fixed',
+    top: '50%',
+    left: '50%',
+    width: '100dvh',
+    height: '100vw',
+    transform: 'translate(-50%, -50%) rotate(90deg)',
+    zIndex: 90,
+  };
+}
+

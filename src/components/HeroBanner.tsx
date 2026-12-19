@@ -55,9 +55,10 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
 
   const media = slides[activeIndex] || slides[0];
   const rawBackdropSrc = getSafeMediaUrl(media.backdrop || media.thumbnail);
+  const backdropReferer = media.sourceUrl || media.detailPageUrl;
   const backdropSrc = rawBackdropSrc
     ? useProxyBackdrop && canUseImageProxy()
-      ? buildImageProxyUrl(rawBackdropSrc)
+      ? buildImageProxyUrl(rawBackdropSrc, backdropReferer)
       : rawBackdropSrc
     : '';
   const explicitPreviewUrl = media.previewVideoUrl ? getSafePreviewVideoUrl(media) : '';

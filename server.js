@@ -958,154 +958,183 @@ async function probeDownloadLink(targetUrl, options = {}) {
     };
   }
 }
+var BROWSER_IMAGE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var IMAGE_FILE_EXT_RE = /\.(?:jpe?g|png|webp|avif|gif|bmp|ico)(?:[?#]|$)/i;
 async function sandboxedFetchBinary(targetUrl, options = {}) {
-  const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) ? Math.max(1e3, Math.min(options.timeoutMs, 1e4)) : 4500;
+  const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) ? Math.max(1e3, Math.min(options.timeoutMs, 1e4)) : 5500;
   const maxSizeBytes = typeof options.maxSizeBytes === "number" && Number.isFinite(options.maxSizeBytes) && options.maxSizeBytes > 0 ? options.maxSizeBytes : 3 * 1024 * 1024;
   const maxRedirects = typeof options.maxRedirects === "number" && Number.isFinite(options.maxRedirects) ? Math.max(0, Math.min(options.maxRedirects, 4)) : 3;
   const startTime = Date.now();
-  const safeUserAgent = sanitizeHeaderValue(options.userAgent, DEFAULT_USER_AGENT, 256);
-  let currentUrl = targetUrl;
-  let redirectsRemaining = maxRedirects;
-  while (true) {
-    const validation = await validateUrlForScraping(currentUrl);
-    if (!validation.isSafe || !validation.sanitizedUrl || !validation.resolvedIps?.length) {
-      throw new Error(`[SECURITY HARDENING] Image blocked: ${validation.error || "unsafe target"}`);
-    }
-    const parsed = new URL(validation.sanitizedUrl);
-    const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-    const isHttps = parsed.protocol === "https:";
-    const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
-    const chosenIp = validation.resolvedIps[0];
-    const chosenFamily = chosenIp.includes(":") ? 6 : 4;
-    const remainingMs = timeoutMs - (Date.now() - startTime);
-    if (remainingMs <= 0) {
-      throw new Error("[EXECUTION TIMEOUT] Image fetch timed out");
-    }
-    const resData = await new Promise((resolve, reject) => {
-      let settled = false;
-      const client = isHttps ? https : http;
-      const req = client.request(
-        {
-          hostname: normalizedHost,
-          port: targetPort,
-          path: parsed.pathname + parsed.search,
-          method: "GET",
-          servername: isHttps ? normalizedHost : void 0,
-          headers: {
-            Host: parsed.host,
-            "User-Agent": safeUserAgent,
-            Accept: "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
-            Referer: `${parsed.origin}/`
+  const safeUserAgent = sanitizeHeaderValue(options.userAgent, BROWSER_IMAGE_USER_AGENT, 256);
+  const preferredReferer = deriveSafeOriginHeader(options.refererUrl);
+  const attemptBinaryFetch = async (refererMode) => {
+    let currentUrl = targetUrl;
+    let redirectsRemaining = maxRedirects;
+    while (true) {
+      const validation = await validateUrlForScraping(currentUrl);
+      if (!validation.isSafe || !validation.sanitizedUrl || !validation.resolvedIps?.length) {
+        throw new Error(`[SECURITY HARDENING] Image blocked: ${validation.error || "unsafe target"}`);
+      }
+      const parsed = new URL(validation.sanitizedUrl);
+      const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+      const isHttps = parsed.protocol === "https:";
+      const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
+      const chosenIp = validation.resolvedIps[0];
+      const chosenFamily = chosenIp.includes(":") ? 6 : 4;
+      const remainingMs = timeoutMs - (Date.now() - startTime);
+      if (remainingMs <= 0) {
+        throw new Error("[EXECUTION TIMEOUT] Image fetch timed out");
+      }
+      const headers = {
+        Host: parsed.host,
+        "User-Agent": safeUserAgent,
+        Accept: "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"
+      };
+      if (refererMode === "preferred" && preferredReferer) {
+        headers.Referer = preferredReferer;
+      } else if (refererMode === "self") {
+        headers.Referer = `${parsed.origin}/`;
+      }
+      const resData = await new Promise((resolve, reject) => {
+        let settled = false;
+        const client = isHttps ? https : http;
+        const req = client.request(
+          {
+            hostname: normalizedHost,
+            port: targetPort,
+            path: parsed.pathname + parsed.search,
+            method: "GET",
+            servername: isHttps ? normalizedHost : void 0,
+            headers,
+            timeout: remainingMs,
+            lookup: (_h, opts, cb) => {
+              if (opts && opts.all) cb(null, [{ address: chosenIp, family: chosenFamily }]);
+              else cb(null, chosenIp, chosenFamily);
+            }
           },
-          timeout: remainingMs,
-          lookup: (_h, opts, cb) => {
-            if (opts && opts.all) cb(null, [{ address: chosenIp, family: chosenFamily }]);
-            else cb(null, chosenIp, chosenFamily);
-          }
-        },
-        (res) => {
-          const statusCode = res.statusCode || 200;
-          if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
-            res.resume();
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve({
-                statusCode,
-                contentType: "",
-                buffer: Buffer.alloc(0),
-                redirectLocation: Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location
-              });
+          (res) => {
+            const statusCode = res.statusCode || 200;
+            if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
+              res.resume();
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve({
+                  statusCode,
+                  contentType: "",
+                  buffer: Buffer.alloc(0),
+                  redirectLocation: Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location
+                });
+              }
+              return;
             }
-            return;
-          }
-          const contentType = String(res.headers["content-type"] || "").toLowerCase();
-          if (statusCode >= 400) {
-            res.resume();
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              reject(new Error(`Upstream image HTTP ${statusCode}`));
+            const contentType = String(res.headers["content-type"] || "").toLowerCase();
+            if (statusCode >= 400) {
+              res.resume();
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error(`Upstream image HTTP ${statusCode}`));
+              }
+              return;
             }
-            return;
-          }
-          if (contentType && !contentType.startsWith("image/") && !contentType.includes("octet-stream")) {
-            res.destroy();
-            req.destroy();
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              reject(new Error("[SECURITY HARDENING] Upstream URL did not return an image"));
-            }
-            return;
-          }
-          let total = 0;
-          const chunks = [];
-          res.on("data", (chunk) => {
-            total += chunk.length;
-            if (total > maxSizeBytes) {
+            const cleanMime = contentType.split(";")[0].trim();
+            const isBlockedPayload = cleanMime === "image/svg+xml" || cleanMime.startsWith("text/html") || cleanMime.startsWith("application/xhtml") || cleanMime.startsWith("application/json") || cleanMime.startsWith("text/plain");
+            const hasImageExtension = IMAGE_FILE_EXT_RE.test(parsed.pathname);
+            const isAllowedMime = !cleanMime || cleanMime.startsWith("image/") || cleanMime.includes("octet-stream") || hasImageExtension && cleanMime === "binary/octet-stream";
+            if (isBlockedPayload || !isAllowedMime) {
               res.destroy();
               req.destroy();
               if (!settled) {
                 settled = true;
                 clearTimeout(timer);
-                reject(new Error("[RESOURCE EXHAUSTION] Image exceeded 3MB limit"));
+                reject(new Error("[SECURITY HARDENING] Upstream URL did not return an image"));
               }
               return;
             }
-            chunks.push(chunk);
-          });
-          res.on("end", () => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve({
-                statusCode,
-                contentType: contentType || "image/jpeg",
-                buffer: Buffer.concat(chunks)
-              });
-            }
-          });
-          res.on("error", (err) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              reject(err);
-            }
-          });
-        }
-      );
-      const timer = setTimeout(() => {
-        req.destroy();
-        if (!settled) {
-          settled = true;
-          reject(new Error("[EXECUTION TIMEOUT] Image fetch timed out"));
-        }
-      }, remainingMs);
-      req.on("error", (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        }
+            let total = 0;
+            const chunks = [];
+            res.on("data", (chunk) => {
+              total += chunk.length;
+              if (total > maxSizeBytes) {
+                res.destroy();
+                req.destroy();
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  reject(new Error("[RESOURCE EXHAUSTION] Image exceeded 3MB limit"));
+                }
+                return;
+              }
+              chunks.push(chunk);
+            });
+            res.on("end", () => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve({
+                  statusCode,
+                  contentType: cleanMime || "image/jpeg",
+                  buffer: Buffer.concat(chunks)
+                });
+              }
+            });
+            res.on("error", (err) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(err);
+              }
+            });
+          }
+        );
+        const timer = setTimeout(() => {
+          req.destroy();
+          if (!settled) {
+            settled = true;
+            reject(new Error("[EXECUTION TIMEOUT] Image fetch timed out"));
+          }
+        }, remainingMs);
+        req.on("error", (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+        req.end();
       });
-      req.end();
-    });
-    if (resData.redirectLocation) {
-      if (redirectsRemaining <= 0) {
-        throw new Error("[SECURITY LIMIT] Too many image redirects");
+      if (resData.redirectLocation) {
+        if (redirectsRemaining <= 0) {
+          throw new Error("[SECURITY LIMIT] Too many image redirects");
+        }
+        currentUrl = new URL(resData.redirectLocation, validation.sanitizedUrl).toString();
+        redirectsRemaining--;
+        continue;
       }
-      currentUrl = new URL(resData.redirectLocation, validation.sanitizedUrl).toString();
-      redirectsRemaining--;
-      continue;
+      return {
+        statusCode: resData.statusCode,
+        contentType: resData.contentType,
+        buffer: resData.buffer,
+        finalUrl: validation.sanitizedUrl
+      };
     }
-    return {
-      statusCode: resData.statusCode,
-      contentType: resData.contentType,
-      buffer: resData.buffer,
-      finalUrl: validation.sanitizedUrl
-    };
+  };
+  const modes = preferredReferer ? ["preferred", "self", "none"] : ["self", "none"];
+  let lastError;
+  for (let i = 0; i < modes.length; i++) {
+    try {
+      return await attemptBinaryFetch(modes[i]);
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : "";
+      const isRetryableAuth = /HTTP (?:401|403)\b/.test(msg);
+      if (!isRetryableAuth || i === modes.length - 1 || Date.now() - startTime >= timeoutMs - 400) {
+        throw err;
+      }
+    }
   }
+  throw lastError instanceof Error ? lastError : new Error("Upstream image fetch failed");
 }
 function sanitizeRangeHeader(rawRange) {
   if (typeof rawRange !== "string") return void 0;
@@ -1928,19 +1957,31 @@ var LAZY_IMG_ATTRS = [
   "data-lazy",
   "data-original",
   "data-thumb",
+  "data-thumb-url",
   "data-thumbnail",
   "data-poster",
   "data-image",
+  "data-image-src",
+  "data-img",
+  "data-src-webp",
+  "data-hi-res",
+  "data-highres",
+  "data-full-src",
   "data-echo",
   "data-ll-src",
+  "data-cfsrc",
+  "data-url",
   "data-srcset",
   "srcset",
   "src",
   "data-bg",
+  "data-bg-src",
   "data-background",
-  "data-background-image"
+  "data-background-image",
+  "data-lazy-background"
 ];
-var PLACEHOLDER_IMG_RE = /^(?:data:|blob:)|(?:blank\.gif|spacer\.gif|transparent\.png|pixel\.(?:gif|png)|placeholder|no[-_]?image|default[-_]?thumb|loading\.(?:gif|svg)|1x1\.(?:gif|png))/i;
+var PLACEHOLDER_IMG_RE = /^(?:data:|blob:)|(?:^|\/)(?:blank|spacer|transparent|pixel|loading|lazy|grey|gray|dummy|empty|spinner|loader)\.(?:gif|png|jpg|jpeg|webp|svg)|(?:placeholder[-_]?(?:img|thumb|poster)?\.(?:gif|png|jpg|jpeg|webp|svg)|no[-_]?image|default[-_]?thumb|1x1\.[a-z]{3,4})(?:[?#]|$)/i;
+var SKIP_IMG_ASSET_RE = /\b(?:site[-_]?logo|header[-_]?logo|footer[-_]?logo|nav[-_]?logo|brand[-_]?logo|favicon|sprite|spacer|pixel|banner[-_]?ad|ad[-_]?banner|avatar)\b|(?:^|\/)(?:logo|favicon|brand|sprite|spacer|pixel)\.[a-z]{3,4}(?:[?#]|$)/i;
 function isPlaceholderImageCandidate(raw) {
   if (!raw) return true;
   const trimmed = decodeHtmlEntities(raw).trim();
@@ -1958,8 +1999,8 @@ function firstSrcFromSrcset(raw) {
   return "";
 }
 function extractBackgroundImageUrl(attrsOrStyle) {
-  const m = /background(?:-image)?\s*:\s*url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(attrsOrStyle);
-  const candidate = m?.[1]?.trim() || "";
+  const m = /background(?:-image)?\s*:\s*(?:[^;"']*?\b)?url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(attrsOrStyle);
+  const candidate = decodeHtmlEntities(m?.[1]?.trim() || "");
   return candidate && !isPlaceholderImageCandidate(candidate) ? candidate : "";
 }
 function extractBestImageCandidateFromAttrs(attrs) {
@@ -1987,8 +2028,8 @@ function extractBestImageFromSnippet(snippet, baseUrl) {
     const attrs = m[1] || "";
     const candidate = extractBestImageCandidateFromAttrs(attrs);
     if (!candidate) continue;
-    const clsAndSrc = `${extractAttr(attrs, "class") || ""} ${candidate}`;
-    if (SKIP_LOGO_RE.test(clsAndSrc)) continue;
+    const clsAndSrc = `${extractAttr(attrs, "class") || ""} ${extractAttr(attrs, "id") || ""} ${candidate}`;
+    if (SKIP_IMG_ASSET_RE.test(clsAndSrc)) continue;
     const resolved = resolveSafeHttpUrl(candidate, baseUrl);
     if (resolved) {
       return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
@@ -2005,11 +2046,11 @@ function extractBestImageFromSnippet(snippet, baseUrl) {
       if (resolved) return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
     }
   }
-  const bgHolderRe = /<[^>]+(?:data-bg|data-background(?:-image)?|background-image|data-poster|data-thumb)[^>]*>/gi;
+  const bgHolderRe = /<[^>]+(?:data-bg(?:-src)?|data-background(?:-image)?|data-lazy-background|data-poster|data-thumb(?:-url)?|data-image(?:-src)?|data-img|background(?:-image)?\s*:)[^>]*>/gi;
   let bh;
   while ((bh = bgHolderRe.exec(snippet)) !== null) {
     const tag = bh[0];
-    if (SKIP_LOGO_RE.test(tag)) continue;
+    if (SKIP_IMG_ASSET_RE.test(tag)) continue;
     const candidate = extractBestImageCandidateFromAttrs(tag);
     if (candidate) {
       const resolved = resolveSafeHttpUrl(candidate, baseUrl);
@@ -2292,14 +2333,13 @@ function hasDownloadSymbolOrHint(rawHtmlSnippet = "", text = "", href = "") {
   return false;
 }
 var SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|playlists?|channels?|next|prev|previous|more|load\s*more|view\s*all|see\s*all|show\s*all|watch\s*all|explore\s*all|all\s*categories|all\s*videos|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
-var SKIP_LOGO_RE = /\b(?:logo|brand|favicon|avatar|icon|sprite|banner-ad|ads?|spacer|pixel|placeholder)\b/i;
 var CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|cat|genre|genres|tag|tags|section|sections|browse|collection|collections|language|languages|topic|topics|channel|channels|playlist|playlists|pl|catalog|list|album|albums|video-category|movies-genre|c|g)\/([^/?#]+)/i;
 var CATEGORY_QUERY_KEYS = ["cat", "category", "genre", "playlist", "list", "tag", "channel", "collection", "album", "series", "type"];
 var CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|cats|cat-list|category|categories|genre|genres|genre-list|playlist|playlists|channel|channels|collections|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
 var SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized|view\s+all|see\s+all|show\s+all)$/i;
 var CATEGORY_PAGINATION_RE = /\b(?:newer|older|previous|prev|next)\s+(?:entries|posts|page|pages|videos|items)\b/i;
-var CARD_CONTAINER_OPEN_RE = /<(article|li|div)\b([^>]*)>/gi;
-var CARD_CONTAINER_CLASS_RE = /\b(?:card|item|video|movie|film|clip|post|thumb|thumbnail|tile|box|media|entry|episode|grid-item|playlist-item|reel)\b/i;
+var CARD_CONTAINER_OPEN_RE = /<(article|li|figure|section|tr|div)\b([^>]*)>/gi;
+var CARD_CONTAINER_CLASS_RE = /\b(?:card|item|video|movie|film|clip|post|thumb|thumbnail|tile|box|media|entry|episode|grid-item|playlist-item|reel|poster|showcase|listing|cell|vid|vod|series|gallery-item|swiper-slide|col(?:-\w+)*)\b/i;
 function slugifyCategory(name) {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
 }
@@ -2617,49 +2657,176 @@ function isInsideIgnoredChrome(pos, ignoredRanges) {
   }
   return false;
 }
+function findBalancedTagEnd(html, openTagEndPos, tagName, maxLookahead = 2800) {
+  const limit = Math.min(html.length, openTagEndPos + maxLookahead);
+  const tokenRe = new RegExp(`<(\\/)?${tagName}\\b`, "gi");
+  tokenRe.lastIndex = openTagEndPos;
+  let depth = 1;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null && m.index < limit) {
+    if (m[1]) {
+      depth--;
+      if (depth === 0) return m.index;
+    } else {
+      depth++;
+    }
+  }
+  return limit;
+}
 function extractNearestCardContext(sanitizedHtml, anchorIndex, anchorLen) {
-  const windowStart = Math.max(0, anchorIndex - 1200);
+  const windowStart = Math.max(0, anchorIndex - 1400);
   const before = sanitizedHtml.slice(windowStart, anchorIndex);
-  let bestOpenPos = -1;
-  let bestTag = "";
-  let bestAttrs = "";
+  const candidates = [];
   CARD_CONTAINER_OPEN_RE.lastIndex = 0;
   let m;
   while ((m = CARD_CONTAINER_OPEN_RE.exec(before)) !== null) {
     const tag = m[1].toLowerCase();
     const attrs = m[2] || "";
-    if (tag === "div" && !CARD_CONTAINER_CLASS_RE.test(attrs)) continue;
-    bestOpenPos = windowStart + m.index;
-    bestTag = tag;
-    bestAttrs = attrs;
+    const matchedClass = tag === "article" || tag === "li" || tag === "figure" || tag === "tr" || CARD_CONTAINER_CLASS_RE.test(attrs);
+    candidates.push({
+      openPos: windowStart + m.index,
+      openTagEnd: windowStart + m.index + m[0].length,
+      tag,
+      attrs,
+      matchedClass
+    });
   }
-  if (bestOpenPos === -1 || !bestTag) {
-    return { snippet: "", containerAttrs: "" };
-  }
-  const afterLimit = Math.min(sanitizedHtml.length, anchorIndex + anchorLen + 1400);
-  const closeRe = new RegExp(`<\\/${bestTag}\\b`, "i");
-  const openTagRe = new RegExp(`<${bestTag}\\b`, "i");
-  const tail = sanitizedHtml.slice(anchorIndex + anchorLen, afterLimit);
-  const closeMatch = closeRe.exec(tail);
-  const endPos = closeMatch ? anchorIndex + anchorLen + closeMatch.index : afterLimit;
-  const candidateSlice = sanitizedHtml.slice(bestOpenPos, endPos);
-  if (candidateSlice.length > 2800) return { snippet: "", containerAttrs: "" };
-  const hrefSet = /* @__PURE__ */ new Set();
-  const hrefScan = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-  let hm;
-  while ((hm = hrefScan.exec(candidateSlice)) !== null) {
-    const h = (hm[1] || hm[2] || "").trim().split("#")[0];
-    if (h && !h.startsWith("#") && !CATEGORY_URL_SEGMENT_RE.test(h)) {
-      hrefSet.add(h);
-      if (hrefSet.size > 2) {
-        return { snippet: "", containerAttrs: "" };
+  const ordered = [
+    ...candidates.filter((c) => c.matchedClass).reverse(),
+    ...candidates.filter((c) => !c.matchedClass && c.tag === "div").reverse()
+  ];
+  let fallbackCandidate = null;
+  for (const cand of ordered) {
+    const endPos = findBalancedTagEnd(sanitizedHtml, cand.openTagEnd, cand.tag, 2800);
+    if (endPos < anchorIndex + anchorLen) continue;
+    const slice = sanitizedHtml.slice(cand.openPos, endPos);
+    if (slice.length > 2800) continue;
+    const hrefSet = /* @__PURE__ */ new Set();
+    const hrefScan = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let hm;
+    let tooMany = false;
+    while ((hm = hrefScan.exec(slice)) !== null) {
+      const h = (hm[1] || hm[2] || "").trim().split("#")[0];
+      if (h && !h.startsWith("#") && !CATEGORY_URL_SEGMENT_RE.test(h)) {
+        hrefSet.add(h);
+        if (hrefSet.size > 2) {
+          tooMany = true;
+          break;
+        }
       }
     }
+    if (tooMany) continue;
+    if (!fallbackCandidate) {
+      fallbackCandidate = { snippet: slice, containerAttrs: cand.attrs };
+    }
+    if (/<(?:img|picture|video|source)\b|background(?:-image)?\s*:|data-bg/i.test(slice)) {
+      return { snippet: slice, containerAttrs: cand.attrs };
+    }
   }
-  void openTagRe;
-  return { snippet: candidateSlice, containerAttrs: bestAttrs };
+  return fallbackCandidate || { snippet: "", containerAttrs: "" };
 }
-function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
+function collectStructuredCatalogMediaHints(rawHtml, effectiveBase) {
+  const map = /* @__PURE__ */ new Map();
+  if (!rawHtml) return map;
+  const recordHint = (rawUrl, thumbVal, durVal, previewVal) => {
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) return;
+    const safeUrl = resolveSafeHttpUrl(rawUrl, effectiveBase);
+    if (!safeUrl) return;
+    const norm = normalizeCrawlUrl(safeUrl);
+    if (!norm) return;
+    const rawThumb = extractThumbnailValue(thumbVal);
+    const safeThumb = rawThumb && !isPlaceholderImageCandidate(rawThumb) ? resolveSafeHttpUrl(rawThumb, effectiveBase) : "";
+    const dur = parseDurationValue(durVal);
+    const prevRaw = typeof previewVal === "string" ? previewVal : "";
+    const safePrev = prevRaw && isDirectPreviewVideoUrl(resolveSafeHttpUrl(prevRaw, effectiveBase)) ? resolveSafeHttpUrl(prevRaw, effectiveBase) : void 0;
+    if (!safeThumb && !dur && !safePrev) return;
+    const existing = map.get(norm) || {};
+    map.set(norm, {
+      thumbnail: existing.thumbnail || safeThumb || void 0,
+      previewVideoUrl: existing.previewVideoUrl || safePrev,
+      duration: existing.duration || dur
+    });
+  };
+  const jsonLdRe = /<script\b[^>]*type=["']?application\/(?:ld\+)?json["']?[^>]*>([\s\S]*?)<\/script>/gi;
+  let jm;
+  let count = 0;
+  while ((jm = jsonLdRe.exec(rawHtml)) !== null && count < 15) {
+    count++;
+    const body = jm[1]?.trim();
+    if (!body || body.length > 35e4) continue;
+    try {
+      const parsed = JSON.parse(body);
+      const walk = (node, depth = 0) => {
+        if (!node || depth > 7) return;
+        if (Array.isArray(node)) {
+          for (const el of node.slice(0, 120)) walk(el, depth + 1);
+          return;
+        }
+        if (typeof node !== "object") return;
+        const obj = node;
+        const targetUrl = obj.url ?? obj["@id"] ?? obj.link ?? obj.href ?? obj.detailUrl;
+        const thumb = obj.thumbnailUrl ?? obj.thumbnail ?? obj.poster ?? obj.posterUrl ?? obj.image ?? obj.cover;
+        if (typeof targetUrl === "string" && thumb) {
+          recordHint(targetUrl, thumb, obj.duration ?? obj.durationSeconds, obj.previewUrl ?? obj.previewVideoUrl);
+        }
+        for (const v of Object.values(obj).slice(0, 60)) {
+          if (v && typeof v === "object") walk(v, depth + 1);
+        }
+      };
+      walk(parsed);
+    } catch {
+    }
+  }
+  return map;
+}
+function extractPageVisualMetadata(rawHtml, baseUrl) {
+  if (!rawHtml || typeof rawHtml !== "string") return {};
+  const sanitized = sanitizeHtml(rawHtml);
+  const effectiveBase = resolveDocumentBaseUrl(sanitized, baseUrl);
+  const linkImageSrcMatch = /<link\b[^>]+rel\s*=\s*["']?image_src["']?[^>]+href\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(sanitized);
+  const rawThumb = extractMetaContent(sanitized, "og:image:secure_url") || extractMetaContent(sanitized, "og:image") || extractMetaContent(sanitized, "twitter:image:src") || extractMetaContent(sanitized, "twitter:image") || linkImageSrcMatch?.[1] || linkImageSrcMatch?.[2] || "";
+  let thumbnail = rawThumb && !isPlaceholderImageCandidate(rawThumb) ? resolveSafeHttpUrl(rawThumb, effectiveBase) : "";
+  if (!thumbnail || SKIP_IMG_ASSET_RE.test(thumbnail)) {
+    const vidPosterMatch = /<video\b[^>]+(?:poster|data-poster)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(sanitized);
+    const vidPosterRaw = vidPosterMatch?.[1] ?? vidPosterMatch?.[2] ?? "";
+    if (vidPosterRaw && !isPlaceholderImageCandidate(vidPosterRaw)) {
+      const safePoster = resolveSafeHttpUrl(vidPosterRaw, effectiveBase);
+      if (safePoster) thumbnail = safePoster;
+    }
+  }
+  if (!thumbnail || SKIP_IMG_ASSET_RE.test(thumbnail)) {
+    const heroImg = extractBestImageFromSnippet(sanitized.slice(0, 6e4), effectiveBase);
+    if (heroImg.safeThumb) thumbnail = heroImg.safeThumb;
+  }
+  const description = cleanText(
+    extractMetaContent(sanitized, "og:description") || extractMetaContent(sanitized, "description") || extractMetaContent(sanitized, "twitter:description"),
+    400
+  );
+  const title = cleanText(
+    extractMetaContent(sanitized, "og:title") || (/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(sanitized)?.[1] || "") || (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized)?.[1] || ""),
+    160
+  );
+  const previewAttrCandidates = [
+    extractMetaContent(sanitized, "og:video:secure_url"),
+    extractMetaContent(sanitized, "og:video:url"),
+    extractMetaContent(sanitized, "og:video"),
+    extractMetaContent(sanitized, "twitter:player:stream")
+  ];
+  const previewScope = sanitized.slice(0, 8e4);
+  const attrPreviewRe = /\b(?:data-preview(?:-video|-url)?|data-trailer|data-hover-video|data-video-preview|data-webm)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let apMatch;
+  while ((apMatch = attrPreviewRe.exec(previewScope)) !== null) {
+    previewAttrCandidates.push(apMatch[1] ?? apMatch[2]);
+  }
+  const previewVideoUrl = extractCardPreviewVideoUrl("", "", previewScope, effectiveBase, "") || pickBestPreviewVideoUrl(previewAttrCandidates, effectiveBase);
+  return {
+    thumbnail: thumbnail && !SKIP_IMG_ASSET_RE.test(thumbnail) ? thumbnail : void 0,
+    previewVideoUrl: previewVideoUrl || void 0,
+    description: description || void 0,
+    title: title || void 0
+  };
+}
+function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 120) {
   const results = [];
   if (!rawHtml || typeof rawHtml !== "string") return results;
   const sanitized = sanitizeHtml(rawHtml);
@@ -2681,7 +2848,7 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
   }
   const byNormUrl = /* @__PURE__ */ new Map();
   const seenTitles = /* @__PURE__ */ new Set();
-  const orphanMediaByNormUrl = /* @__PURE__ */ new Map();
+  const orphanMediaByNormUrl = collectStructuredCatalogMediaHints(rawHtml, effectiveBase);
   const pageCategory = inferCategoryFromUrl(baseUrl);
   const pageTitleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized);
   const docPageTitle = pageTitleMatch?.[1] ? cleanText(pageTitleMatch[1], 120) : "";
@@ -2727,6 +2894,7 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
     }
     return found;
   };
+  const candidates = [];
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let match;
   while ((match = anchorRe.exec(sanitized)) !== null) {
@@ -2800,30 +2968,75 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
     if (earlyRole === "page-link" || earlyRole === "category-link") {
       continue;
     }
-    let imgInfo = extractBestImageFromSnippet(inner, effectiveBase);
-    const hasLogoInside = /<img\b([^>]*)/i.test(inner) && SKIP_LOGO_RE.test(inner) && !imgInfo.safeThumb;
-    if (hasLogoInside) continue;
     const cardCtx = extractNearestCardContext(sanitized, match.index, match[0].length);
     if (PAGINATION_CONTAINER_RE.test(cardCtx.containerAttrs) || PAGINATION_URL_RE.test(pathLower)) {
       continue;
     }
+    let imgInfo = extractBestImageFromSnippet(inner, effectiveBase);
     if (!imgInfo.safeThumb && cardCtx.snippet) {
       imgInfo = extractBestImageFromSnippet(cardCtx.snippet, effectiveBase);
     }
+    if (!imgInfo.safeThumb && /<img\b/i.test(inner) && SKIP_IMG_ASSET_RE.test(inner)) {
+      continue;
+    }
     const previewVideoUrl = extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, inner, effectiveBase, cardCtx.containerAttrs) || (cardCtx.snippet ? extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, cardCtx.snippet, effectiveBase, cardCtx.containerAttrs) : void 0);
+    const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerTextEarly;
+    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerTextEarly) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
+    const duration = clockMatch ? parseDurationValue(clockMatch[1]) : void 0;
+    if (imgInfo.safeThumb || previewVideoUrl || duration) {
+      const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
+      orphanMediaByNormUrl.set(normKey, {
+        thumbnail: prevOrphan.thumbnail || imgInfo.safeThumb || void 0,
+        previewVideoUrl: prevOrphan.previewVideoUrl || previewVideoUrl,
+        duration: prevOrphan.duration || duration
+      });
+    }
+    candidates.push({
+      index: match.index,
+      fullLen: match[0].length,
+      attrs,
+      inner,
+      fetchUrl,
+      parsed,
+      normKey,
+      pathLower,
+      relAttr,
+      linkTitleAttrEarly,
+      rawInnerTextEarly,
+      insideEpisodeContainer,
+      containerHint,
+      cardCtx,
+      imgInfo,
+      previewVideoUrl,
+      duration
+    });
+  }
+  for (const cand of candidates) {
+    const {
+      attrs,
+      inner,
+      fetchUrl,
+      parsed,
+      normKey,
+      pathLower,
+      relAttr,
+      linkTitleAttrEarly,
+      rawInnerTextEarly,
+      insideEpisodeContainer,
+      containerHint,
+      cardCtx,
+      imgInfo,
+      previewVideoUrl,
+      duration
+    } = cand;
     const imgAlt = cleanText(extractAttr(imgInfo.imgAttrs, "alt") || extractAttr(imgInfo.imgAttrs, "title") || "", 140);
     const headingMatch = /<h[1-5]\b[^>]*>([\s\S]*?)<\/h[1-5]>/i.exec(inner);
     const headingText = headingMatch ? cleanText(headingMatch[1], 140) : "";
-    const linkTitleAttr = linkTitleAttrEarly;
-    const rawInnerText = rawInnerTextEarly;
-    const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerText;
-    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
-    const duration = clockMatch ? parseDurationValue(clockMatch[1]) : void 0;
-    const cleanedInnerTitle = rawInnerText.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "").replace(/\s+/g, " ").trim();
-    const cleanedLinkTitle = linkTitleAttr.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, "").trim();
+    const cleanedInnerTitle = rawInnerTextEarly.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "").replace(/\s+/g, " ").trim();
+    const cleanedLinkTitle = linkTitleAttrEarly.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, "").trim();
     const rawCandidateTitle = headingText || cleanedInnerTitle || imgAlt || cleanedLinkTitle;
     let title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, "").trim();
-    const nearestSec = getNearestSection(match.index);
+    const nearestSec = getNearestSection(cand.index);
     const anchorClassAndId = `${extractAttr(attrs, "class") || ""} ${extractAttr(attrs, "id") || ""}`;
     const isEpisodeContainerOrUrl = insideEpisodeContainer || EPISODE_CONTAINER_RE.test(cardCtx.containerAttrs) || EPISODE_CONTAINER_RE.test(anchorClassAndId) || EPISODE_URL_RE.test(pathLower) || EPISODE_LINK_TEXT_RE.test(title);
     const epContext = [nearestSec?.name || "", docH1Title || docPageTitle || "", insideEpisodeContainer ? "episodes" : "", cardCtx.containerAttrs].filter(Boolean).join(" ");
@@ -2838,14 +3051,6 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
       }
     }
     if (!title || title.length < 3 && !isEpisodeAnchor) {
-      if (imgInfo.safeThumb || previewVideoUrl || duration) {
-        const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
-        orphanMediaByNormUrl.set(normKey, {
-          thumbnail: prevOrphan.thumbnail || imgInfo.safeThumb || void 0,
-          previewVideoUrl: prevOrphan.previewVideoUrl || previewVideoUrl,
-          duration: prevOrphan.duration || duration
-        });
-      }
       continue;
     }
     if (SKIP_CATALOG_TEXT_RE.test(title) && !isEpisodeAnchor) continue;
@@ -3442,7 +3647,7 @@ function extractMediaFromHtml(html, baseUrl, options = {}) {
   const effectiveBaseUrl = resolveDocumentBaseUrl(sanitized, baseUrl);
   const pageDrmHints = extractDrmHintsFromText(html, effectiveBaseUrl);
   const microdataItems = extractMicrodataMedia(sanitized);
-  const catalogItems = includeCatalog ? extractCatalogContentItems(html, baseUrl, 60) : [];
+  const catalogItems = includeCatalog ? extractCatalogContentItems(html, baseUrl, 120) : [];
   const items = [];
   const seenUrls = /* @__PURE__ */ new Set();
   let baseHostname = "unknown";
@@ -3500,7 +3705,7 @@ function extractMediaFromHtml(html, baseUrl, options = {}) {
     const desc = cleanText(raw.description || ogDesc || `Extracted from ${baseHostname}`, 400);
     const safeThumb = raw.thumbnail ? resolveSafeHttpUrl(raw.thumbnail, effectiveBaseUrl) : "";
     const derivedThumb = isEmbedPlayer ? derivePlayerThumbnail(cleanStream) || "" : "";
-    const thumb = safeThumb || ogImage || derivedThumb || defaultThumbnail(raw.mediaType);
+    const thumb = isCatalogCard ? safeThumb || derivedThumb || "" : safeThumb || ogImage || derivedThumb || defaultThumbnail(raw.mediaType);
     const realDuration = raw.duration && raw.duration > 0 ? raw.duration : isCatalogCard ? 0 : ogDuration && ogDuration > 0 ? ogDuration : 0;
     const category = categorizeMedia(title, desc, realDuration, cleanStream);
     const durationFormatted = realDuration > 0 ? formatDuration(realDuration) : isCatalogCard ? "PREVIEW" : isHlsStream || isEmbedPlayer ? "STREAM" : "MP4";
@@ -4366,6 +4571,7 @@ async function crawlMediaBatch(options) {
     enqueue(options.seedUrl, true);
   }
   const allItems = [];
+  const itemIndexByStreamKey = /* @__PURE__ */ new Map();
   const pagesCrawled = [];
   const siteCategoriesMap = /* @__PURE__ */ new Map();
   const registerSiteCategory = (cat) => {
@@ -4403,8 +4609,10 @@ async function crawlMediaBatch(options) {
         checkRes.detectedFilename || ""
       );
       if (verifiedDirect && allowDirect) {
+        const directKey = verifiedDirect.streamUrl.split("#")[0];
+        itemIndexByStreamKey.set(directKey, allItems.length);
         allItems.push(verifiedDirect);
-        seenStreams.add(verifiedDirect.streamUrl.split("#")[0]);
+        seenStreams.add(directKey);
       }
       pagesCrawled.push({
         url: checkRes.finalUrl,
@@ -4546,10 +4754,36 @@ async function crawlMediaBatch(options) {
           }
         }
         const key = item.streamUrl.split("#")[0];
-        if (!seenStreams.has(key)) {
+        const existingIdx = itemIndexByStreamKey.get(key);
+        if (existingIdx !== void 0) {
+          const prev = allItems[existingIdx];
+          const prevCats = prev.siteCategories && prev.siteCategories.length > 0 ? prev.siteCategories : prev.siteCategory ? [prev.siteCategory] : [];
+          const nextCats = item.siteCategories && item.siteCategories.length > 0 ? item.siteCategories : item.siteCategory ? [item.siteCategory] : [];
+          const mergedCats = Array.from(/* @__PURE__ */ new Set([...prevCats, ...nextCats]));
+          const prevIsGeneric = !prev.siteCategory || /^(?:latest|recent|new|home|featured|all|videos|general)$/i.test(prev.siteCategory.trim());
+          const nextIsSpecific = Boolean(item.siteCategory) && !/^(?:latest|recent|new|home|featured|all|videos|general)$/i.test(item.siteCategory.trim());
+          const preferredCat = prevIsGeneric && nextIsSpecific ? item.siteCategory : prev.siteCategory || item.siteCategory;
+          const preferredCatUrl = preferredCat === item.siteCategory ? item.siteCategoryUrl || prev.siteCategoryUrl : prev.siteCategoryUrl || item.siteCategoryUrl;
+          allItems[existingIdx] = {
+            ...prev,
+            thumbnail: prev.thumbnail || item.thumbnail,
+            backdrop: prev.backdrop || item.backdrop || prev.thumbnail || item.thumbnail,
+            previewVideoUrl: prev.previewVideoUrl || item.previewVideoUrl,
+            duration: prev.duration || item.duration,
+            durationFormatted: prev.durationFormatted || item.durationFormatted,
+            description: prev.description || item.description,
+            siteCategory: preferredCat,
+            siteCategoryUrl: preferredCatUrl,
+            siteCategories: mergedCats.length > 0 ? mergedCats : prev.siteCategories
+          };
+        } else if (!seenStreams.has(key)) {
           seenStreams.add(key);
+          itemIndexByStreamKey.set(key, allItems.length);
           allItems.push(item);
           newFound++;
+        } else {
+          itemIndexByStreamKey.set(key, allItems.length);
+          allItems.push(item);
         }
       }
       pagesCrawled.push({
@@ -5040,12 +5274,14 @@ async function startServer() {
   app.get("/api/image-proxy", checkApiRateLimit, async (req, res) => {
     try {
       const targetUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+      const refererUrl = typeof req.query.ref === "string" ? req.query.ref.trim() : "";
       if (!targetUrl || targetUrl.length > 2048) {
         return res.status(400).json({ success: false, error: "Valid image URL is required" });
       }
       const imgRes = await sandboxedFetchBinary(targetUrl, {
-        timeoutMs: 4500,
-        maxSizeBytes: 3 * 1024 * 1024
+        timeoutMs: 6e3,
+        maxSizeBytes: 3 * 1024 * 1024,
+        refererUrl: refererUrl && refererUrl.length <= 2048 ? refererUrl : void 0
       });
       const rawCt = (imgRes.contentType || "image/jpeg").split(";")[0].trim().toLowerCase();
       const safeCt = /^image\/[a-z0-9.+-]+$/i.test(rawCt) && rawCt !== "image/svg+xml" ? rawCt : "image/jpeg";
@@ -5127,6 +5363,7 @@ async function startServer() {
       });
       const contentType = String(fetchRes.headers["content-type"] || "");
       let items = [];
+      let pageMeta = {};
       if (fetchRes.isBinaryMedia || contentType.toLowerCase().startsWith("video/") || contentType.toLowerCase().startsWith("audio/") || contentType.toLowerCase().includes("mpegurl") || contentType.toLowerCase().includes("dash+xml") || fetchRes.detectedFilename) {
         const direct = buildDirectMediaItem(
           fetchRes.finalUrl,
@@ -5139,6 +5376,7 @@ async function startServer() {
           items = [direct];
         }
       } else if (fetchRes.statusCode < 400) {
+        pageMeta = extractPageVisualMetadata(fetchRes.body, fetchRes.finalUrl);
         items = extractMediaFromHtml(fetchRes.body, fetchRes.finalUrl, {
           mp4Only: resolvedMp4Only,
           includeCatalog: false
@@ -5245,11 +5483,14 @@ async function startServer() {
         return 0;
       };
       const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
+      const resolvedPageThumb = pageMeta.thumbnail || items.find((i) => i.thumbnail)?.thumbnail;
+      const resolvedPagePreview = pageMeta.previewVideoUrl || items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
       if (bestItem) {
-        const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail;
-        const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
+        const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail || pageMeta.thumbnail;
+        const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl || pageMeta.previewVideoUrl;
         if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
         if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
+        if (!bestItem.description && pageMeta.description) bestItem.description = pageMeta.description;
       }
       return res.json({
         success: true,
@@ -5257,6 +5498,9 @@ async function startServer() {
         statusCode: fetchRes.statusCode,
         items,
         bestItem,
+        pageThumbnail: resolvedPageThumb,
+        pagePreviewVideoUrl: resolvedPagePreview,
+        pageDescription: pageMeta.description,
         mp4Only: resolvedMp4Only,
         downloadCheck: buildDownloadCheckSummary(items, resolvedMp4Only)
       });

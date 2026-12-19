@@ -14,6 +14,7 @@ import {
   formatFileSize,
   isMp4VideoUrlOrFile,
   extractMediaFromHtml,
+  extractPageVisualMetadata,
   discoverCrawlLinks,
   buildDirectMediaItem,
 } from './src/security/htmlSanitizer.ts';
@@ -370,12 +371,14 @@ async function startServer() {
   app.get('/api/image-proxy', checkApiRateLimit, async (req: Request, res: Response) => {
     try {
       const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      const refererUrl = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
       if (!targetUrl || targetUrl.length > 2048) {
         return res.status(400).json({ success: false, error: 'Valid image URL is required' });
       }
       const imgRes = await sandboxedFetchBinary(targetUrl, {
-        timeoutMs: 4500,
+        timeoutMs: 6000,
         maxSizeBytes: 3 * 1024 * 1024,
+        refererUrl: refererUrl && refererUrl.length <= 2048 ? refererUrl : undefined,
       });
       const rawCt = (imgRes.contentType || 'image/jpeg').split(';')[0].trim().toLowerCase();
       const safeCt = /^image\/[a-z0-9.+-]+$/i.test(rawCt) && rawCt !== 'image/svg+xml'
@@ -472,6 +475,7 @@ async function startServer() {
 
       const contentType = String(fetchRes.headers['content-type'] || '');
       let items: MediaItem[] = [];
+      let pageMeta: { thumbnail?: string; previewVideoUrl?: string; description?: string; title?: string } = {};
 
       if (
         fetchRes.isBinaryMedia ||
@@ -496,6 +500,7 @@ async function startServer() {
           items = [direct];
         }
       } else if (fetchRes.statusCode < 400) {
+        pageMeta = extractPageVisualMetadata(fetchRes.body, fetchRes.finalUrl);
         items = extractMediaFromHtml(fetchRes.body, fetchRes.finalUrl, {
           mp4Only: resolvedMp4Only,
           includeCatalog: false,
@@ -631,11 +636,14 @@ async function startServer() {
         return 0;
       };
       const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
+      const resolvedPageThumb = pageMeta.thumbnail || items.find((i) => i.thumbnail)?.thumbnail;
+      const resolvedPagePreview = pageMeta.previewVideoUrl || items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
       if (bestItem) {
-        const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail;
-        const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
+        const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail || pageMeta.thumbnail;
+        const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl || pageMeta.previewVideoUrl;
         if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
         if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
+        if (!bestItem.description && pageMeta.description) bestItem.description = pageMeta.description;
       }
 
       return res.json({
@@ -644,6 +652,9 @@ async function startServer() {
         statusCode: fetchRes.statusCode,
         items,
         bestItem,
+        pageThumbnail: resolvedPageThumb,
+        pagePreviewVideoUrl: resolvedPagePreview,
+        pageDescription: pageMeta.description,
         mp4Only: resolvedMp4Only,
         downloadCheck: buildDownloadCheckSummary(items, resolvedMp4Only),
       });

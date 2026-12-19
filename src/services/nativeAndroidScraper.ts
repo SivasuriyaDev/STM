@@ -1,6 +1,7 @@
 import { CapacitorHttp, HttpOptions, HttpResponse } from '@capacitor/core';
 import {
   extractMediaFromHtml,
+  extractPageVisualMetadata,
   extractSiteCategories,
   discoverCrawlLinks,
   normalizeCrawlUrl,
@@ -47,6 +48,9 @@ export interface NativeResolveResponse {
   statusCode: number;
   items: MediaItem[];
   bestItem: MediaItem | null;
+  pageThumbnail?: string;
+  pagePreviewVideoUrl?: string;
+  pageDescription?: string;
   mp4Only: boolean;
   error?: string;
 }
@@ -515,6 +519,7 @@ export async function nativeScrapeWebsite(
   const queue: string[] = [];
   const queuedSet = new Set<string>();
   const allItems: MediaItem[] = [];
+  const itemIndexByStreamKey = new Map<string, number>();
   const siteCategoriesMap = new Map<string, SiteCategory>();
 
   const registerSiteCategory = (cat: SiteCategory) => {
@@ -635,8 +640,41 @@ export async function nativeScrapeWebsite(
         }
       }
       const key = item.streamUrl.split('#')[0];
-      if (!seenStreams.has(key)) {
+      const existingIdx = itemIndexByStreamKey.get(key);
+      if (existingIdx !== undefined) {
+        const prev = allItems[existingIdx];
+        const prevCats = prev.siteCategories && prev.siteCategories.length > 0
+          ? prev.siteCategories
+          : prev.siteCategory
+          ? [prev.siteCategory]
+          : [];
+        const nextCats = item.siteCategories && item.siteCategories.length > 0
+          ? item.siteCategories
+          : item.siteCategory
+          ? [item.siteCategory]
+          : [];
+        const mergedCats = Array.from(new Set([...prevCats, ...nextCats]));
+        const prevIsGeneric = !prev.siteCategory || /^(?:latest|recent|new|home|featured|all|videos|general)$/i.test(prev.siteCategory.trim());
+        const nextIsSpecific = Boolean(item.siteCategory) && !/^(?:latest|recent|new|home|featured|all|videos|general)$/i.test(item.siteCategory!.trim());
+        const preferredCat = prevIsGeneric && nextIsSpecific ? item.siteCategory : (prev.siteCategory || item.siteCategory);
+        const preferredCatUrl = preferredCat === item.siteCategory
+          ? (item.siteCategoryUrl || prev.siteCategoryUrl)
+          : (prev.siteCategoryUrl || item.siteCategoryUrl);
+        allItems[existingIdx] = {
+          ...prev,
+          thumbnail: prev.thumbnail || item.thumbnail,
+          backdrop: prev.backdrop || item.backdrop || prev.thumbnail || item.thumbnail,
+          previewVideoUrl: prev.previewVideoUrl || item.previewVideoUrl,
+          duration: prev.duration || item.duration,
+          durationFormatted: prev.durationFormatted || item.durationFormatted,
+          description: prev.description || item.description,
+          siteCategory: preferredCat,
+          siteCategoryUrl: preferredCatUrl,
+          siteCategories: mergedCats.length > 0 ? mergedCats : prev.siteCategories,
+        };
+      } else if (!seenStreams.has(key)) {
         seenStreams.add(key);
+        itemIndexByStreamKey.set(key, allItems.length);
         allItems.push(item);
       }
     }
@@ -739,6 +777,7 @@ export async function nativeResolveMediaItem(
 
   const pageRes = await nativeFetchPage(check.url, headers, httpClient, signal);
   let items: MediaItem[] = [];
+  let pageMeta: { thumbnail?: string; previewVideoUrl?: string; description?: string; title?: string } = {};
 
   if (pageRes.isBinaryMedia) {
     const direct = buildDirectMediaItem(
@@ -756,6 +795,7 @@ export async function nativeResolveMediaItem(
       items = [direct];
     }
   } else if (pageRes.statusCode < 400) {
+    pageMeta = extractPageVisualMetadata(pageRes.body, pageRes.finalUrl);
     items = extractMediaFromHtml(pageRes.body, pageRes.finalUrl, {
       mp4Only,
       includeCatalog: false,
@@ -866,11 +906,14 @@ export async function nativeResolveMediaItem(
     return 0;
   };
   const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
+  const resolvedPageThumb = pageMeta.thumbnail || items.find((i) => i.thumbnail)?.thumbnail;
+  const resolvedPagePreview = pageMeta.previewVideoUrl || items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
   if (bestItem) {
-    const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail;
-    const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
+    const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail || pageMeta.thumbnail;
+    const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl || pageMeta.previewVideoUrl;
     if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
     if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
+    if (!bestItem.description && pageMeta.description) bestItem.description = pageMeta.description;
   }
 
   return {
@@ -879,6 +922,9 @@ export async function nativeResolveMediaItem(
     statusCode: pageRes.statusCode,
     items,
     bestItem,
+    pageThumbnail: resolvedPageThumb,
+    pagePreviewVideoUrl: resolvedPagePreview,
+    pageDescription: pageMeta.description,
     mp4Only,
   };
 }

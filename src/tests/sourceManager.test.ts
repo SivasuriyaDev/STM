@@ -9,6 +9,7 @@ import {
   filterVideoOnlyItems,
   dedupeVideoItems,
   mergeStage3PlayLink,
+  mergeStage3PageMetadata,
   planCatalogItemsToResolve,
   computeLibraryStats,
   planCategoryUrlsToAutoLoad,
@@ -285,6 +286,114 @@ test('planCatalogItemsToResolve picks unresolved items round-robin across catego
   assert.equal(stats.playLinksAttached, 1);
   assert.equal(stats.catalogPending, 3);
 });
+
+test('mergeStage3PlayLink preserves unique card poster over generic fallback and mergeStage3PageMetadata attaches poster without stream', () => {
+  const cardWithPoster = makeVideo({
+    id: 'cat-card-thumb',
+    title: 'Ocean Wonders',
+    sourceKind: 'catalog',
+    format: 'page',
+    streamUrl: 'https://site.org/watch/ocean-wonders',
+    detailPageUrl: 'https://site.org/watch/ocean-wonders',
+    thumbnail: 'https://cdn.site.org/cards/ocean-wonders.jpg',
+  });
+  const streamWithGenericPoster = makeVideo({
+    id: 'stream-1',
+    sourceKind: 'download',
+    format: 'mp4',
+    streamUrl: 'https://cdn.site.org/ocean-wonders.mp4',
+    thumbnail: 'https://cdn.site.org/site-default.jpg',
+    playMode: 'direct',
+  });
+
+  const merged = mergeStage3PlayLink([cardWithPoster], cardWithPoster, streamWithGenericPoster, [streamWithGenericPoster]);
+  assert.equal(merged.attached, true);
+  assert.equal(merged.attachedItem?.thumbnail, 'https://cdn.site.org/cards/ocean-wonders.jpg');
+
+  const cardWithoutPoster = makeVideo({
+    id: 'cat-no-thumb',
+    title: 'Alpine Dawn',
+    description: '',
+    sourceKind: 'catalog',
+    format: 'page',
+    streamUrl: 'https://site.org/watch/alpine-dawn',
+    detailPageUrl: 'https://site.org/watch/alpine-dawn',
+    thumbnail: '',
+  });
+  const metaResult = mergeStage3PageMetadata([cardWithoutPoster], cardWithoutPoster, {
+    thumbnail: 'https://cdn.site.org/cards/alpine-dawn.jpg',
+    previewVideoUrl: 'https://cdn.site.org/previews/alpine-dawn.mp4',
+    description: 'High altitude sunrise expedition.',
+  });
+  assert.equal(metaResult.changed, true);
+  assert.equal(metaResult.updated.length, 1);
+  assert.equal(metaResult.updated[0].thumbnail, 'https://cdn.site.org/cards/alpine-dawn.jpg');
+  assert.equal(metaResult.updated[0].previewVideoUrl, 'https://cdn.site.org/previews/alpine-dawn.mp4');
+  assert.equal(metaResult.updated[0].description, 'High altitude sunrise expedition.');
+});
+
+test('dedupeVideoItems merges trailing-slash and www variants in-place without duplicating cards', () => {
+  const existing = [
+    makeVideo({
+      id: 'v-slash',
+      title: 'Mountain Film',
+      sourceKind: 'catalog',
+      streamUrl: 'https://www.site.org/watch/mountain/',
+      detailPageUrl: 'https://www.site.org/watch/mountain/',
+      thumbnail: '',
+    }),
+  ];
+  const incoming = [
+    makeVideo({
+      id: 'v-noslash',
+      title: 'Mountain Film',
+      sourceKind: 'catalog',
+      streamUrl: 'https://site.org/watch/mountain',
+      detailPageUrl: 'https://site.org/watch/mountain',
+      thumbnail: 'https://cdn.site.org/mountain.jpg',
+    }),
+  ];
+
+  const deduped = dedupeVideoItems(existing, incoming);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].thumbnail, 'https://cdn.site.org/mountain.jpg');
+});
+
+test('mergeStage3PlayLink attaches play links to distinct catalog detail pages even when resolved streamUrl matches', () => {
+  const cardA = makeVideo({
+    id: 'cat-a',
+    title: 'Film Alpha',
+    sourceKind: 'catalog',
+    streamUrl: 'https://site.org/watch/alpha',
+    detailPageUrl: 'https://site.org/watch/alpha',
+    thumbnail: 'https://cdn.site.org/alpha.jpg',
+  });
+  const cardB = makeVideo({
+    id: 'cat-b',
+    title: 'Film Beta',
+    sourceKind: 'catalog',
+    streamUrl: 'https://site.org/watch/beta',
+    detailPageUrl: 'https://site.org/watch/beta',
+    thumbnail: 'https://cdn.site.org/beta.jpg',
+  });
+  const sharedEmbed = makeVideo({
+    id: 'embed-shared',
+    sourceKind: 'online-player',
+    playMode: 'external',
+    streamUrl: 'https://player.site.org/common-embed',
+  });
+
+  const step1 = mergeStage3PlayLink([cardA, cardB], cardA, sharedEmbed, []);
+  const step2 = mergeStage3PlayLink(step1.updated, cardB, sharedEmbed, []);
+
+  assert.equal(step2.updated.length, 2);
+  assert.equal(step2.updated[0].playLinkAttached, true);
+  assert.equal(step2.updated[1].playLinkAttached, true);
+  assert.equal(step2.updated[0].thumbnail, 'https://cdn.site.org/alpha.jpg');
+  assert.equal(step2.updated[1].thumbnail, 'https://cdn.site.org/beta.jpg');
+});
+
+
 
 
 

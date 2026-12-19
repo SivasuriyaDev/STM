@@ -75,19 +75,31 @@ const LAZY_IMG_ATTRS = [
   'data-lazy',
   'data-original',
   'data-thumb',
+  'data-thumb-url',
   'data-thumbnail',
   'data-poster',
   'data-image',
+  'data-image-src',
+  'data-img',
+  'data-src-webp',
+  'data-hi-res',
+  'data-highres',
+  'data-full-src',
   'data-echo',
   'data-ll-src',
+  'data-cfsrc',
+  'data-url',
   'data-srcset',
   'srcset',
   'src',
   'data-bg',
+  'data-bg-src',
   'data-background',
   'data-background-image',
+  'data-lazy-background',
 ];
-const PLACEHOLDER_IMG_RE = /^(?:data:|blob:)|(?:blank\.gif|spacer\.gif|transparent\.png|pixel\.(?:gif|png)|placeholder|no[-_]?image|default[-_]?thumb|loading\.(?:gif|svg)|1x1\.(?:gif|png))/i;
+const PLACEHOLDER_IMG_RE = /^(?:data:|blob:)|(?:^|\/)(?:blank|spacer|transparent|pixel|loading|lazy|grey|gray|dummy|empty|spinner|loader)\.(?:gif|png|jpg|jpeg|webp|svg)|(?:placeholder[-_]?(?:img|thumb|poster)?\.(?:gif|png|jpg|jpeg|webp|svg)|no[-_]?image|default[-_]?thumb|1x1\.[a-z]{3,4})(?:[?#]|$)/i;
+const SKIP_IMG_ASSET_RE = /\b(?:site[-_]?logo|header[-_]?logo|footer[-_]?logo|nav[-_]?logo|brand[-_]?logo|favicon|sprite|spacer|pixel|banner[-_]?ad|ad[-_]?banner|avatar)\b|(?:^|\/)(?:logo|favicon|brand|sprite|spacer|pixel)\.[a-z]{3,4}(?:[?#]|$)/i;
 
 function isPlaceholderImageCandidate(raw?: string): boolean {
   if (!raw) return true;
@@ -108,8 +120,8 @@ function firstSrcFromSrcset(raw: string): string {
 }
 
 function extractBackgroundImageUrl(attrsOrStyle: string): string {
-  const m = /background(?:-image)?\s*:\s*url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(attrsOrStyle);
-  const candidate = m?.[1]?.trim() || '';
+  const m = /background(?:-image)?\s*:\s*(?:[^;"']*?\b)?url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(attrsOrStyle);
+  const candidate = decodeHtmlEntities(m?.[1]?.trim() || '');
   return candidate && !isPlaceholderImageCandidate(candidate) ? candidate : '';
 }
 
@@ -140,15 +152,15 @@ function extractBestImageFromSnippet(snippet: string, baseUrl: string): { rawImg
     const attrs = m[1] || '';
     const candidate = extractBestImageCandidateFromAttrs(attrs);
     if (!candidate) continue;
-    const clsAndSrc = `${extractAttr(attrs, 'class') || ''} ${candidate}`;
-    if (SKIP_LOGO_RE.test(clsAndSrc)) continue;
+    const clsAndSrc = `${extractAttr(attrs, 'class') || ''} ${extractAttr(attrs, 'id') || ''} ${candidate}`;
+    if (SKIP_IMG_ASSET_RE.test(clsAndSrc)) continue;
     const resolved = resolveSafeHttpUrl(candidate, baseUrl);
     if (resolved) {
       return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
     }
   }
 
-  // Fallback: <picture><source srcset="..."> or <div/span data-bg="..." style="background-image:url(...)">
+  // Fallback: <picture><source srcset="..."> or <div/span data-bg="..." style="background[-image]:url(...)">
   const pictureSourceRe = /<source\b([^>]+)\/?>/gi;
   let ps: RegExpExecArray | null;
   while ((ps = pictureSourceRe.exec(snippet)) !== null) {
@@ -161,11 +173,11 @@ function extractBestImageFromSnippet(snippet: string, baseUrl: string): { rawImg
     }
   }
 
-  const bgHolderRe = /<[^>]+(?:data-bg|data-background(?:-image)?|background-image|data-poster|data-thumb)[^>]*>/gi;
+  const bgHolderRe = /<[^>]+(?:data-bg(?:-src)?|data-background(?:-image)?|data-lazy-background|data-poster|data-thumb(?:-url)?|data-image(?:-src)?|data-img|background(?:-image)?\s*:)[^>]*>/gi;
   let bh: RegExpExecArray | null;
   while ((bh = bgHolderRe.exec(snippet)) !== null) {
     const tag = bh[0];
-    if (SKIP_LOGO_RE.test(tag)) continue;
+    if (SKIP_IMG_ASSET_RE.test(tag)) continue;
     const candidate = extractBestImageCandidateFromAttrs(tag);
     if (candidate) {
       const resolved = resolveSafeHttpUrl(candidate, baseUrl);
@@ -531,15 +543,14 @@ export function hasDownloadSymbolOrHint(rawHtmlSnippet = '', text = '', href = '
 }
 
 const SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|playlists?|channels?|next|prev|previous|more|load\s*more|view\s*all|see\s*all|show\s*all|watch\s*all|explore\s*all|all\s*categories|all\s*videos|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
-const SKIP_LOGO_RE = /\b(?:logo|brand|favicon|avatar|icon|sprite|banner-ad|ads?|spacer|pixel|placeholder)\b/i;
 
 const CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|cat|genre|genres|tag|tags|section|sections|browse|collection|collections|language|languages|topic|topics|channel|channels|playlist|playlists|pl|catalog|list|album|albums|video-category|movies-genre|c|g)\/([^/?#]+)/i;
 const CATEGORY_QUERY_KEYS = ['cat', 'category', 'genre', 'playlist', 'list', 'tag', 'channel', 'collection', 'album', 'series', 'type'];
 const CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|cats|cat-list|category|categories|genre|genres|genre-list|playlist|playlists|channel|channels|collections|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
 const SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized|view\s+all|see\s+all|show\s+all)$/i;
 const CATEGORY_PAGINATION_RE = /\b(?:newer|older|previous|prev|next)\s+(?:entries|posts|page|pages|videos|items)\b/i;
-const CARD_CONTAINER_OPEN_RE = /<(article|li|div)\b([^>]*)>/gi;
-const CARD_CONTAINER_CLASS_RE = /\b(?:card|item|video|movie|film|clip|post|thumb|thumbnail|tile|box|media|entry|episode|grid-item|playlist-item|reel)\b/i;
+const CARD_CONTAINER_OPEN_RE = /<(article|li|figure|section|tr|div)\b([^>]*)>/gi;
+const CARD_CONTAINER_CLASS_RE = /\b(?:card|item|video|movie|film|clip|post|thumb|thumbnail|tile|box|media|entry|episode|grid-item|playlist-item|reel|poster|showcase|listing|cell|vid|vod|series|gallery-item|swiper-slide|col(?:-\w+)*)\b/i;
 
 function slugifyCategory(name: string): string {
   return name
@@ -979,67 +990,235 @@ function isInsideIgnoredChrome(pos: number, ignoredRanges: Array<[number, number
   return false;
 }
 
+function findBalancedTagEnd(html: string, openTagEndPos: number, tagName: string, maxLookahead = 2800): number {
+  const limit = Math.min(html.length, openTagEndPos + maxLookahead);
+  const tokenRe = new RegExp(`<(\\/)?${tagName}\\b`, 'gi');
+  tokenRe.lastIndex = openTagEndPos;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(html)) !== null && m.index < limit) {
+    if (m[1]) {
+      depth--;
+      if (depth === 0) return m.index;
+    } else {
+      depth++;
+    }
+  }
+  return limit;
+}
+
 function extractNearestCardContext(
   sanitizedHtml: string,
   anchorIndex: number,
   anchorLen: number
 ): { snippet: string; containerAttrs: string } {
-  const windowStart = Math.max(0, anchorIndex - 1200);
+  const windowStart = Math.max(0, anchorIndex - 1400);
   const before = sanitizedHtml.slice(windowStart, anchorIndex);
 
-  let bestOpenPos = -1;
-  let bestTag = '';
-  let bestAttrs = '';
-
+  const candidates: Array<{ openPos: number; openTagEnd: number; tag: string; attrs: string; matchedClass: boolean }> = [];
   CARD_CONTAINER_OPEN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = CARD_CONTAINER_OPEN_RE.exec(before)) !== null) {
     const tag = m[1].toLowerCase();
     const attrs = m[2] || '';
-    if (tag === 'div' && !CARD_CONTAINER_CLASS_RE.test(attrs)) continue;
-    bestOpenPos = windowStart + m.index;
-    bestTag = tag;
-    bestAttrs = attrs;
+    const matchedClass = tag === 'article' || tag === 'li' || tag === 'figure' || tag === 'tr' || CARD_CONTAINER_CLASS_RE.test(attrs);
+    candidates.push({
+      openPos: windowStart + m.index,
+      openTagEnd: windowStart + m.index + m[0].length,
+      tag,
+      attrs,
+      matchedClass,
+    });
   }
 
-  if (bestOpenPos === -1 || !bestTag) {
-    return { snippet: '', containerAttrs: '' };
-  }
+  // Prefer semantic/class-matched containers first, then fall back to nearest enclosing <div> single-card wrappers
+  const ordered = [
+    ...candidates.filter((c) => c.matchedClass).reverse(),
+    ...candidates.filter((c) => !c.matchedClass && c.tag === 'div').reverse(),
+  ];
 
-  const afterLimit = Math.min(sanitizedHtml.length, anchorIndex + anchorLen + 1400);
-  const closeRe = new RegExp(`<\\/${bestTag}\\b`, 'i');
-  const openTagRe = new RegExp(`<${bestTag}\\b`, 'i');
-  const tail = sanitizedHtml.slice(anchorIndex + anchorLen, afterLimit);
-  const closeMatch = closeRe.exec(tail);
-  const endPos = closeMatch ? anchorIndex + anchorLen + closeMatch.index : afterLimit;
+  let fallbackCandidate: { snippet: string; containerAttrs: string } | null = null;
 
-  // Ensure the slice isn't spanning a multi-card grid wrapper by capping at nested same-tag opening cards
-  const candidateSlice = sanitizedHtml.slice(bestOpenPos, endPos);
-  if (candidateSlice.length > 2800) return { snippet: '', containerAttrs: '' };
+  for (const cand of ordered) {
+    const endPos = findBalancedTagEnd(sanitizedHtml, cand.openTagEnd, cand.tag, 2800);
+    if (endPos < anchorIndex + anchorLen) continue;
+    const slice = sanitizedHtml.slice(cand.openPos, endPos);
+    if (slice.length > 2800) continue;
 
-  // Avoid bleeding across multiple distinct video detail URLs
-  const hrefSet = new Set<string>();
-  const hrefScan = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-  let hm: RegExpExecArray | null;
-  while ((hm = hrefScan.exec(candidateSlice)) !== null) {
-    const h = (hm[1] || hm[2] || '').trim().split('#')[0];
-    if (h && !h.startsWith('#') && !CATEGORY_URL_SEGMENT_RE.test(h)) {
-      hrefSet.add(h);
-      if (hrefSet.size > 2) {
-        return { snippet: '', containerAttrs: '' };
+    // Avoid bleeding across multiple distinct video detail URLs
+    const hrefSet = new Set<string>();
+    const hrefScan = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let hm: RegExpExecArray | null;
+    let tooMany = false;
+    while ((hm = hrefScan.exec(slice)) !== null) {
+      const h = (hm[1] || hm[2] || '').trim().split('#')[0];
+      if (h && !h.startsWith('#') && !CATEGORY_URL_SEGMENT_RE.test(h)) {
+        hrefSet.add(h);
+        if (hrefSet.size > 2) {
+          tooMany = true;
+          break;
+        }
       }
     }
-  }
-  void openTagRe;
+    if (tooMany) continue;
 
-  return { snippet: candidateSlice, containerAttrs: bestAttrs };
+    if (!fallbackCandidate) {
+      fallbackCandidate = { snippet: slice, containerAttrs: cand.attrs };
+    }
+    // Keep stepping outward once if the inner div (e.g. <div class="card-body">) doesn't contain the card image yet
+    if (/<(?:img|picture|video|source)\b|background(?:-image)?\s*:|data-bg/i.test(slice)) {
+      return { snippet: slice, containerAttrs: cand.attrs };
+    }
+  }
+
+  return fallbackCandidate || { snippet: '', containerAttrs: '' };
+}
+
+function collectStructuredCatalogMediaHints(
+  rawHtml: string,
+  effectiveBase: string
+): Map<string, { thumbnail?: string; previewVideoUrl?: string; duration?: number }> {
+  const map = new Map<string, { thumbnail?: string; previewVideoUrl?: string; duration?: number }>();
+  if (!rawHtml) return map;
+
+  const recordHint = (rawUrl: unknown, thumbVal: unknown, durVal?: unknown, previewVal?: unknown) => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return;
+    const safeUrl = resolveSafeHttpUrl(rawUrl, effectiveBase);
+    if (!safeUrl) return;
+    const norm = normalizeCrawlUrl(safeUrl);
+    if (!norm) return;
+    const rawThumb = extractThumbnailValue(thumbVal);
+    const safeThumb = rawThumb && !isPlaceholderImageCandidate(rawThumb) ? resolveSafeHttpUrl(rawThumb, effectiveBase) : '';
+    const dur = parseDurationValue(durVal);
+    const prevRaw = typeof previewVal === 'string' ? previewVal : '';
+    const safePrev = prevRaw && isDirectPreviewVideoUrl(resolveSafeHttpUrl(prevRaw, effectiveBase))
+      ? resolveSafeHttpUrl(prevRaw, effectiveBase)
+      : undefined;
+    if (!safeThumb && !dur && !safePrev) return;
+    const existing = map.get(norm) || {};
+    map.set(norm, {
+      thumbnail: existing.thumbnail || safeThumb || undefined,
+      previewVideoUrl: existing.previewVideoUrl || safePrev,
+      duration: existing.duration || dur,
+    });
+  };
+
+  const jsonLdRe = /<script\b[^>]*type=["']?application\/(?:ld\+)?json["']?[^>]*>([\s\S]*?)<\/script>/gi;
+  let jm: RegExpExecArray | null;
+  let count = 0;
+  while ((jm = jsonLdRe.exec(rawHtml)) !== null && count < 15) {
+    count++;
+    const body = jm[1]?.trim();
+    if (!body || body.length > 350_000) continue;
+    try {
+      const parsed = JSON.parse(body);
+      const walk = (node: unknown, depth = 0) => {
+        if (!node || depth > 7) return;
+        if (Array.isArray(node)) {
+          for (const el of node.slice(0, 120)) walk(el, depth + 1);
+          return;
+        }
+        if (typeof node !== 'object') return;
+        const obj = node as Record<string, unknown>;
+        const targetUrl = obj.url ?? obj['@id'] ?? obj.link ?? obj.href ?? obj.detailUrl;
+        const thumb = obj.thumbnailUrl ?? obj.thumbnail ?? obj.poster ?? obj.posterUrl ?? obj.image ?? obj.cover;
+        if (typeof targetUrl === 'string' && thumb) {
+          recordHint(targetUrl, thumb, obj.duration ?? obj.durationSeconds, obj.previewUrl ?? obj.previewVideoUrl);
+        }
+        for (const v of Object.values(obj).slice(0, 60)) {
+          if (v && typeof v === 'object') walk(v, depth + 1);
+        }
+      };
+      walk(parsed);
+    } catch {
+      // Ignore invalid JSON script blocks
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Extracts explicit detail-page poster thumbnail, preview clip, and description cleanly
+ * even when a page does not expose a direct playable stream yet.
+ */
+export function extractPageVisualMetadata(
+  rawHtml: string,
+  baseUrl: string
+): { thumbnail?: string; previewVideoUrl?: string; description?: string; title?: string } {
+  if (!rawHtml || typeof rawHtml !== 'string') return {};
+  const sanitized = sanitizeHtml(rawHtml);
+  const effectiveBase = resolveDocumentBaseUrl(sanitized, baseUrl);
+
+  const linkImageSrcMatch = /<link\b[^>]+rel\s*=\s*["']?image_src["']?[^>]+href\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(sanitized);
+  const rawThumb =
+    extractMetaContent(sanitized, 'og:image:secure_url') ||
+    extractMetaContent(sanitized, 'og:image') ||
+    extractMetaContent(sanitized, 'twitter:image:src') ||
+    extractMetaContent(sanitized, 'twitter:image') ||
+    linkImageSrcMatch?.[1] ||
+    linkImageSrcMatch?.[2] ||
+    '';
+
+  let thumbnail = rawThumb && !isPlaceholderImageCandidate(rawThumb)
+    ? resolveSafeHttpUrl(rawThumb, effectiveBase)
+    : '';
+
+  if (!thumbnail || SKIP_IMG_ASSET_RE.test(thumbnail)) {
+    const vidPosterMatch = /<video\b[^>]+(?:poster|data-poster)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(sanitized);
+    const vidPosterRaw = vidPosterMatch?.[1] ?? vidPosterMatch?.[2] ?? '';
+    if (vidPosterRaw && !isPlaceholderImageCandidate(vidPosterRaw)) {
+      const safePoster = resolveSafeHttpUrl(vidPosterRaw, effectiveBase);
+      if (safePoster) thumbnail = safePoster;
+    }
+  }
+
+  if (!thumbnail || SKIP_IMG_ASSET_RE.test(thumbnail)) {
+    const heroImg = extractBestImageFromSnippet(sanitized.slice(0, 60000), effectiveBase);
+    if (heroImg.safeThumb) thumbnail = heroImg.safeThumb;
+  }
+
+  const description = cleanText(
+    extractMetaContent(sanitized, 'og:description') ||
+      extractMetaContent(sanitized, 'description') ||
+      extractMetaContent(sanitized, 'twitter:description'),
+    400
+  );
+  const title = cleanText(
+    extractMetaContent(sanitized, 'og:title') ||
+      (/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(sanitized)?.[1] || '') ||
+      (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized)?.[1] || ''),
+    160
+  );
+  const previewAttrCandidates: Array<string | undefined> = [
+    extractMetaContent(sanitized, 'og:video:secure_url'),
+    extractMetaContent(sanitized, 'og:video:url'),
+    extractMetaContent(sanitized, 'og:video'),
+    extractMetaContent(sanitized, 'twitter:player:stream'),
+  ];
+  const previewScope = sanitized.slice(0, 80000);
+  const attrPreviewRe = /\b(?:data-preview(?:-video|-url)?|data-trailer|data-hover-video|data-video-preview|data-webm)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let apMatch: RegExpExecArray | null;
+  while ((apMatch = attrPreviewRe.exec(previewScope)) !== null) {
+    previewAttrCandidates.push(apMatch[1] ?? apMatch[2]);
+  }
+  const previewVideoUrl =
+    extractCardPreviewVideoUrl('', '', previewScope, effectiveBase, '') ||
+    pickBestPreviewVideoUrl(previewAttrCandidates, effectiveBase);
+
+  return {
+    thumbnail: thumbnail && !SKIP_IMG_ASSET_RE.test(thumbnail) ? thumbnail : undefined,
+    previewVideoUrl: previewVideoUrl || undefined,
+    description: description || undefined,
+    title: title || undefined,
+  };
 }
 
 /**
  * Safely extracts all visible content titles + preview thumbnails + hover clips from a streaming/catalog webpage
- * (handling lazy-loaded images, sibling thumbnail/title anchors, and exact section/playlist categories).
+ * (handling lazy-loaded images, sibling thumbnail/title anchors regardless of order, and exact section/playlist categories).
  */
-export function extractCatalogContentItems(rawHtml: string, baseUrl: string, maxItems = 60): ExtractedMediaRaw[] {
+export function extractCatalogContentItems(rawHtml: string, baseUrl: string, maxItems = 120): ExtractedMediaRaw[] {
   const results: ExtractedMediaRaw[] = [];
   if (!rawHtml || typeof rawHtml !== 'string') return results;
 
@@ -1065,7 +1244,7 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
   const byNormUrl = new Map<string, ExtractedMediaRaw>();
   const seenTitles = new Set<string>();
-  const orphanMediaByNormUrl = new Map<string, { thumbnail?: string; previewVideoUrl?: string; duration?: number }>();
+  const orphanMediaByNormUrl = collectStructuredCatalogMediaHints(rawHtml, effectiveBase);
   const pageCategory = inferCategoryFromUrl(baseUrl);
   const pageTitleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized);
   const docPageTitle = pageTitleMatch?.[1] ? cleanText(pageTitleMatch[1], 120) : '';
@@ -1118,9 +1297,32 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     return found;
   };
 
+  interface ParsedAnchorCandidate {
+    index: number;
+    fullLen: number;
+    attrs: string;
+    inner: string;
+    fetchUrl: string;
+    parsed: URL;
+    normKey: string;
+    pathLower: string;
+    relAttr: string;
+    linkTitleAttrEarly: string;
+    rawInnerTextEarly: string;
+    insideEpisodeContainer: boolean;
+    containerHint: string;
+    cardCtx: { snippet: string; containerAttrs: string };
+    imgInfo: { rawImg: string; imgAttrs: string; safeThumb: string };
+    previewVideoUrl?: string;
+    duration?: number;
+  }
+
+  const candidates: ParsedAnchorCandidate[] = [];
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let match: RegExpExecArray | null;
 
+  // Pass 1: Collect every valid anchor + extract card thumbnails/previews into orphanMediaByNormUrl BEFORE building items,
+  // so title anchors appearing BEFORE sibling thumbnail anchors still receive their poster thumbnail!
   while ((match = anchorRe.exec(sanitized)) !== null) {
     if (isInsideIgnoredChrome(match.index, ignoredRanges)) continue;
     const attrs = match[1] || '';
@@ -1155,7 +1357,6 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     const linkTitleAttrEarly = cleanText(extractAttr(attrs, 'title') || extractAttr(attrs, 'aria-label') || '', 140);
     const rawInnerTextEarly = cleanText(inner, 140);
 
-    // Check enclosing context before anchor for open pagination or episode containers
     const windowStart = Math.max(0, match.index - 1200);
     const beforeSlice = sanitized.slice(windowStart, match.index);
     let insidePaginationContainer = false;
@@ -1194,7 +1395,6 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
     const containerHint = `${insidePaginationContainer ? 'pagination ' : ''}${insideEpisodeContainer ? 'episodes ' : ''}`.trim();
 
-    // Strictly reject pagination / multiple-page links and category/archive index links BEFORE extracting card media
     const earlyRole = classifyExtractedLink(fetchUrl, {
       baseUrl,
       linkText: rawInnerTextEarly || linkTitleAttrEarly,
@@ -1206,20 +1406,18 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       continue;
     }
 
-    // Extract best lazy/standard thumbnail inside <a> first, then fall back to enclosing card container
-    let imgInfo = extractBestImageFromSnippet(inner, effectiveBase);
-    const hasLogoInside = /<img\b([^>]*)/i.test(inner) && SKIP_LOGO_RE.test(inner) && !imgInfo.safeThumb;
-    if (hasLogoInside) continue;
-
     const cardCtx = extractNearestCardContext(sanitized, match.index, match[0].length);
-    if (
-      PAGINATION_CONTAINER_RE.test(cardCtx.containerAttrs) ||
-      PAGINATION_URL_RE.test(pathLower)
-    ) {
+    if (PAGINATION_CONTAINER_RE.test(cardCtx.containerAttrs) || PAGINATION_URL_RE.test(pathLower)) {
       continue;
     }
+
+    let imgInfo = extractBestImageFromSnippet(inner, effectiveBase);
     if (!imgInfo.safeThumb && cardCtx.snippet) {
       imgInfo = extractBestImageFromSnippet(cardCtx.snippet, effectiveBase);
+    }
+    // Skip anchor if its only inner image is a site chrome logo/favicon and there is no valid card thumbnail
+    if (!imgInfo.safeThumb && /<img\b/i.test(inner) && SKIP_IMG_ASSET_RE.test(inner)) {
+      continue;
     }
 
     const previewVideoUrl =
@@ -1228,22 +1426,72 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
         ? extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, cardCtx.snippet, effectiveBase, cardCtx.containerAttrs)
         : undefined);
 
+    const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerTextEarly;
+    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerTextEarly) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
+    const duration = clockMatch ? parseDurationValue(clockMatch[1]) : undefined;
+
+    if (imgInfo.safeThumb || previewVideoUrl || duration) {
+      const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
+      orphanMediaByNormUrl.set(normKey, {
+        thumbnail: prevOrphan.thumbnail || imgInfo.safeThumb || undefined,
+        previewVideoUrl: prevOrphan.previewVideoUrl || previewVideoUrl,
+        duration: prevOrphan.duration || duration,
+      });
+    }
+
+    candidates.push({
+      index: match.index,
+      fullLen: match[0].length,
+      attrs,
+      inner,
+      fetchUrl,
+      parsed,
+      normKey,
+      pathLower,
+      relAttr,
+      linkTitleAttrEarly,
+      rawInnerTextEarly,
+      insideEpisodeContainer,
+      containerHint,
+      cardCtx,
+      imgInfo,
+      previewVideoUrl,
+      duration,
+    });
+  }
+
+  // Pass 2: Assemble deduplicated catalog cards with complete thumbnails, previews, and section categories
+  for (const cand of candidates) {
+    const {
+      attrs,
+      inner,
+      fetchUrl,
+      parsed,
+      normKey,
+      pathLower,
+      relAttr,
+      linkTitleAttrEarly,
+      rawInnerTextEarly,
+      insideEpisodeContainer,
+      containerHint,
+      cardCtx,
+      imgInfo,
+      previewVideoUrl,
+      duration,
+    } = cand;
+
     const imgAlt = cleanText(extractAttr(imgInfo.imgAttrs, 'alt') || extractAttr(imgInfo.imgAttrs, 'title') || '', 140);
     const headingMatch = /<h[1-5]\b[^>]*>([\s\S]*?)<\/h[1-5]>/i.exec(inner);
     const headingText = headingMatch ? cleanText(headingMatch[1], 140) : '';
-    const linkTitleAttr = linkTitleAttrEarly;
-    const rawInnerText = rawInnerTextEarly;
-
-    const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerText;
-    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
-    const duration = clockMatch ? parseDurationValue(clockMatch[1]) : undefined;
-    const cleanedInnerTitle = rawInnerText.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '').replace(/\s+/g, ' ').trim();
-    const cleanedLinkTitle = linkTitleAttr.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, '').trim();
+    const cleanedInnerTitle = rawInnerTextEarly.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '').replace(/\s+/g, ' ').trim();
+    const cleanedLinkTitle = linkTitleAttrEarly
+      .replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, '')
+      .trim();
 
     const rawCandidateTitle = headingText || cleanedInnerTitle || imgAlt || cleanedLinkTitle;
     let title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, '').trim();
 
-    const nearestSec = getNearestSection(match.index);
+    const nearestSec = getNearestSection(cand.index);
     const anchorClassAndId = `${extractAttr(attrs, 'class') || ''} ${extractAttr(attrs, 'id') || ''}`;
     const isEpisodeContainerOrUrl =
       insideEpisodeContainer ||
@@ -1252,11 +1500,12 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       EPISODE_URL_RE.test(pathLower) ||
       EPISODE_LINK_TEXT_RE.test(title);
 
-    const epContext = [nearestSec?.name || '', docH1Title || docPageTitle || '', insideEpisodeContainer ? 'episodes' : '', cardCtx.containerAttrs].filter(Boolean).join(' ');
+    const epContext = [nearestSec?.name || '', docH1Title || docPageTitle || '', insideEpisodeContainer ? 'episodes' : '', cardCtx.containerAttrs]
+      .filter(Boolean)
+      .join(' ');
     const parsedEp = parseEpisodeMetadata(title, fetchUrl, epContext);
     const isEpisodeAnchor = parsedEp.isEpisode || isEpisodeContainerOrUrl;
 
-    // Normalize short numeric or bare "Ep 1" episode links using the series title so they display clearly in the library
     if (isEpisodeAnchor && parsedEp.isEpisode && parsedEp.episodeNumber !== undefined) {
       const bareEpOnly = /^(?:\d{1,4}|(?:episode|ep\.?|part|pt\.?|chapter|ch\.?)\s*#?\s*\d{1,4}|e\d{1,4}|s\d{1,2}\s*[.\-_x:\s]*e\d{1,4})$/i.test(title);
       if (bareEpOnly && parsedEp.seriesTitle && parsedEp.seriesTitle !== 'Series') {
@@ -1268,23 +1517,12 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       }
     }
 
-    // If this anchor is just an image wrapper with no title, stash its thumbnail/preview for the sibling title anchor
     if (!title || (title.length < 3 && !isEpisodeAnchor)) {
-      if (imgInfo.safeThumb || previewVideoUrl || duration) {
-        const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
-        orphanMediaByNormUrl.set(normKey, {
-          thumbnail: prevOrphan.thumbnail || imgInfo.safeThumb || undefined,
-          previewVideoUrl: prevOrphan.previewVideoUrl || previewVideoUrl,
-          duration: prevOrphan.duration || duration,
-        });
-      }
       continue;
     }
 
     if (SKIP_CATALOG_TEXT_RE.test(title) && !isEpisodeAnchor) continue;
     if ((!isEpisodeAnchor && PAGINATION_TEXT_RE.test(title)) || CATEGORY_PAGINATION_RE.test(title)) continue;
-
-    // Also skip titles that explicitly indicate paginated index links (e.g. "Action Videos - Page 2")
     if (/\bpage\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(title)) continue;
 
     const orphan = orphanMediaByNormUrl.get(normKey);
@@ -1292,7 +1530,6 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     const finalPreview = previewVideoUrl || orphan?.previewVideoUrl;
     const finalDuration = duration || orphan?.duration;
 
-    // If we already created a card for this exact detail URL (e.g. first anchor was thumbnail, second is heading title), enrich it!
     const existingItem = byNormUrl.get(normKey);
     if (existingItem) {
       if (headingText && headingText.length >= 3 && (!existingItem.title || existingItem.title === imgAlt || headingText.length > existingItem.title.length)) {
@@ -1306,7 +1543,6 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
     if (results.length >= maxItems) continue;
 
-    // Require either a preview thumbnail, a preview video clip, a heading/media-hinted path, OR a verified episode link
     const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
     if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage && !isEpisodeAnchor) continue;
 
@@ -2079,7 +2315,7 @@ export function extractMediaFromHtml(
   const effectiveBaseUrl = resolveDocumentBaseUrl(sanitized, baseUrl);
   const pageDrmHints = extractDrmHintsFromText(html, effectiveBaseUrl);
   const microdataItems = extractMicrodataMedia(sanitized);
-  const catalogItems = includeCatalog ? extractCatalogContentItems(html, baseUrl, 60) : [];
+  const catalogItems = includeCatalog ? extractCatalogContentItems(html, baseUrl, 120) : [];
   const items: MediaItem[] = [];
   const seenUrls = new Set<string>();
 
@@ -2161,7 +2397,10 @@ export function extractMediaFromHtml(
     const desc = cleanText(raw.description || ogDesc || `Extracted from ${baseHostname}`, 400);
     const safeThumb = raw.thumbnail ? resolveSafeHttpUrl(raw.thumbnail, effectiveBaseUrl) : '';
     const derivedThumb = isEmbedPlayer ? derivePlayerThumbnail(cleanStream) || '' : '';
-    const thumb = safeThumb || ogImage || derivedThumb || defaultThumbnail(raw.mediaType);
+    // Keep catalog listing cards free from inheriting the listing page's generic og:image so Stage 3 backfills real per-video posters
+    const thumb = isCatalogCard
+      ? (safeThumb || derivedThumb || '')
+      : (safeThumb || ogImage || derivedThumb || defaultThumbnail(raw.mediaType));
     const realDuration = raw.duration && raw.duration > 0 ? raw.duration : (isCatalogCard ? 0 : (ogDuration && ogDuration > 0 ? ogDuration : 0));
     const category = categorizeMedia(title, desc, realDuration, cleanStream);
     const durationFormatted = realDuration > 0

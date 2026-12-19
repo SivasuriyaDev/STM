@@ -28,9 +28,10 @@ export const VideoPreviewSurface: React.FC<VideoPreviewSurfaceProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const safeThumb = getSafeMediaUrl(item.thumbnail);
+  const thumbReferer = item.sourceUrl || item.detailPageUrl;
   const activeThumbSrc = safeThumb
     ? useProxyThumb && canUseImageProxy()
-      ? buildImageProxyUrl(safeThumb)
+      ? buildImageProxyUrl(safeThumb, thumbReferer)
       : safeThumb
     : '';
   const safePreviewUrl = getSafePreviewVideoUrl(item);

@@ -173,35 +173,58 @@ function pickPreferredSiteCategory(prev?: string, incoming?: string): string | u
  * attaches playable video links in-place without duplicating library entries.
  */
 export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): MediaItem[] {
-  const byKey = new Map<string, MediaItem>();
-  const keyByDetailUrl = new Map<string, string>();
+  const result: MediaItem[] = [];
+  const idxByStreamKey = new Map<string, number>();
+  const idxByNormStream = new Map<string, number>();
+  const idxByDetailUrl = new Map<string, number>();
   const makeKey = (url: string) => (url || '').split('#')[0].trim();
   const detailKeyOf = (item: MediaItem): string => {
     const raw = item.detailPageUrl || (item.sourceKind === 'catalog' ? item.streamUrl : '');
     return raw ? normalizeUrlKey(raw) : '';
+  };
+  const indexItemAt = (idx: number, item: MediaItem) => {
+    const key = makeKey(item.streamUrl);
+    const normStream = normalizeUrlKey(key);
+    const dk = detailKeyOf(item);
+    if (key && !idxByStreamKey.has(key)) idxByStreamKey.set(key, idx);
+    if (normStream && !idxByNormStream.has(normStream)) idxByNormStream.set(normStream, idx);
+    if (dk) idxByDetailUrl.set(dk, idx);
   };
 
   for (const rawItem of filterVideoOnlyItems(existing)) {
     const item = ensureItemEpisodeMetadata(rawItem);
     const key = makeKey(item.streamUrl);
     if (!key) continue;
-    byKey.set(key, item);
-    const dk = detailKeyOf(item);
-    if (dk) keyByDetailUrl.set(dk, key);
+    const idx = result.length;
+    result.push(item);
+    indexItemAt(idx, item);
   }
 
   for (const rawIncoming of filterVideoOnlyItems(incoming)) {
     const item = ensureItemEpisodeMetadata(rawIncoming);
     const key = makeKey(item.streamUrl);
     if (!key) continue;
+    const normStream = normalizeUrlKey(key);
     const dk = detailKeyOf(item);
 
-    let matchedKey = byKey.has(key) ? key : dk ? keyByDetailUrl.get(dk) : undefined;
-    const prev = matchedKey ? byKey.get(matchedKey) : undefined;
+    let matchedIdx: number | undefined = dk ? idxByDetailUrl.get(dk) : undefined;
+    if (matchedIdx === undefined) {
+      const streamCandidate = idxByStreamKey.get(key) ?? (normStream ? idxByNormStream.get(normStream) : undefined);
+      if (streamCandidate !== undefined) {
+        const candidatePrev = result[streamCandidate];
+        const prevDk = detailKeyOf(candidatePrev);
+        if (!dk || !prevDk || dk === prevDk) {
+          matchedIdx = streamCandidate;
+        }
+      }
+    }
 
-    if (!prev) {
-      byKey.set(key, item);
-      if (dk) keyByDetailUrl.set(dk, key);
+    const prev = matchedIdx !== undefined ? result[matchedIdx] : undefined;
+
+    if (!prev || matchedIdx === undefined) {
+      const idx = result.length;
+      result.push(item);
+      indexItemAt(idx, item);
     } else {
       const mergedCategories = mergeCategoryLabels(
         prev.siteCategories,
@@ -241,12 +264,8 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
           episodeLabel: prev.episodeLabel || item.episodeLabel,
           qualityVariants: item.qualityVariants && item.qualityVariants.length > 0 ? item.qualityVariants : prev.qualityVariants,
         };
-        if (matchedKey && matchedKey !== key) {
-          byKey.delete(matchedKey);
-        }
-        byKey.set(key, upgradedItem);
-        const upgradedDk = detailKeyOf(upgradedItem);
-        if (upgradedDk) keyByDetailUrl.set(upgradedDk, key);
+        result[matchedIdx] = upgradedItem;
+        indexItemAt(matchedIdx, upgradedItem);
       } else {
         const prevCatCount = prev.siteCategories?.length ?? (prev.siteCategory ? 1 : 0);
         const nextCatCount = mergedCategories?.length ?? 0;
@@ -286,13 +305,14 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
             drm: item.drm || prev.drm,
             playLinkAttached: Boolean(prev.playLinkAttached || item.playLinkAttached),
           };
-          if (matchedKey) byKey.set(matchedKey, enriched);
+          result[matchedIdx] = enriched;
+          indexItemAt(matchedIdx, enriched);
         }
       }
     }
   }
 
-  return Array.from(byKey.values());
+  return result;
 }
 
 /**
@@ -312,12 +332,18 @@ export function mergeStage3PlayLink(
     (v) => v && v.mediaType === 'video' && v.playMode !== 'external' && Boolean(getSafeMediaUrl(v.streamUrl))
   );
 
+  const preferredThumb = getSafeMediaUrl(catalogItem.thumbnail) || getSafeMediaUrl(bestItem.thumbnail);
+  const preferredBackdrop =
+    getSafeMediaUrl(catalogItem.backdrop) ||
+    getSafeMediaUrl(bestItem.backdrop) ||
+    preferredThumb;
+
   const hydrated: MediaItem = ensureItemEpisodeMetadata({
     ...bestItem,
     id: catalogItem.id,
     title: catalogItem.title && catalogItem.title.length >= 4 ? catalogItem.title : bestItem.title,
-    thumbnail: bestItem.thumbnail || catalogItem.thumbnail,
-    backdrop: bestItem.backdrop || catalogItem.backdrop || bestItem.thumbnail || catalogItem.thumbnail,
+    thumbnail: preferredThumb || '',
+    backdrop: preferredBackdrop || undefined,
     previewVideoUrl: catalogItem.previewVideoUrl || bestItem.previewVideoUrl,
     description: catalogItem.description || bestItem.description,
     category: catalogItem.episodeNumber !== undefined ? 'TV & Web Series' : (bestItem.category || catalogItem.category),
@@ -341,6 +367,48 @@ export function mergeStage3PlayLink(
     updated: dedupeVideoItems(existingLibrary, [hydrated]),
     attachedItem: hydrated,
     attached: true,
+  };
+}
+
+/**
+ * Attaches visual metadata (poster thumbnail, hover preview video, description) fetched from a detail page
+ * onto an existing catalog card in-place even when no direct MP4/embed stream was resolved yet.
+ */
+export function mergeStage3PageMetadata(
+  existingLibrary: MediaItem[],
+  catalogItem: MediaItem,
+  meta: { thumbnail?: string; previewVideoUrl?: string; description?: string }
+): { updated: MediaItem[]; updatedItem: MediaItem | null; changed: boolean } {
+  const safeThumb = getSafeMediaUrl(meta.thumbnail);
+  const safePreview = getSafeMediaUrl(meta.previewVideoUrl);
+  const safeDesc = meta.description?.trim() || '';
+
+  const nextThumb = getSafeMediaUrl(catalogItem.thumbnail) || safeThumb;
+  const nextBackdrop = getSafeMediaUrl(catalogItem.backdrop) || nextThumb;
+  const nextPreview = catalogItem.previewVideoUrl || safePreview;
+  const nextDesc = catalogItem.description || safeDesc;
+
+  const changed =
+    (Boolean(nextThumb) && nextThumb !== getSafeMediaUrl(catalogItem.thumbnail)) ||
+    (Boolean(nextPreview) && nextPreview !== catalogItem.previewVideoUrl) ||
+    (Boolean(nextDesc) && nextDesc !== catalogItem.description);
+
+  if (!changed) {
+    return { updated: existingLibrary, updatedItem: null, changed: false };
+  }
+
+  const hydrated: MediaItem = ensureItemEpisodeMetadata({
+    ...catalogItem,
+    thumbnail: nextThumb || '',
+    backdrop: nextBackdrop || undefined,
+    previewVideoUrl: nextPreview || undefined,
+    description: nextDesc || '',
+  });
+
+  return {
+    updated: dedupeVideoItems(existingLibrary, [hydrated]),
+    updatedItem: hydrated,
+    changed: true,
   };
 }
 

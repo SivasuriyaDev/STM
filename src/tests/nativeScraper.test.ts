@@ -206,3 +206,101 @@ test('nativeResolveMediaItem resolves detail page to verified MP4 download via H
   assert.equal(resolved.bestItem.streamUrl, 'https://cdn.example.com/files/movie_2160p.mp4');
   assert.equal(resolved.bestItem.verificationStatus, 'verified');
 });
+
+test('nativeScrapeWebsite enriches missing thumbnail when duplicate video link appears on a subsequent page with poster', async () => {
+  const mockClient: NativeHttpClient = {
+    async request(options) {
+      if (options.url.includes('page=2')) {
+        return {
+          status: 200,
+          url: 'https://cinema.example.com/videos?page=2',
+          headers: { 'Content-Type': 'text/html' },
+          data: `
+            <html>
+              <body>
+                <section>
+                  <h2>Sci-Fi</h2>
+                  <article class="video-card">
+                    <a href="/watch/shared-film">
+                      <img data-src="https://cdn.example.com/posters/shared-film.jpg" alt="Shared Film" />
+                      <h3>Shared Film</h3>
+                    </a>
+                  </article>
+                </section>
+              </body>
+            </html>
+          `,
+        };
+      }
+      return {
+        status: 200,
+        url: 'https://cinema.example.com/videos',
+        headers: { 'Content-Type': 'text/html' },
+        data: `
+          <html>
+            <body>
+              <section>
+                <h2>Latest</h2>
+                <div class="plain-list">
+                  <a href="/watch/shared-film">Shared Film</a>
+                </div>
+              </section>
+              <div class="pagination"><a href="/videos?page=2">Next</a></div>
+            </body>
+          </html>
+        `,
+      };
+    },
+  };
+
+  const result = await nativeScrapeWebsite(
+    {
+      url: 'https://cinema.example.com/videos',
+      deepCrawl: true,
+      includeCatalog: true,
+      mp4Only: false,
+      maxPagesInBatch: 3,
+    },
+    undefined,
+    mockClient
+  );
+
+  assert.equal(result.success, true);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].thumbnail, 'https://cdn.example.com/posters/shared-film.jpg');
+  assert.equal(result.items[0].siteCategory, 'Sci-Fi');
+});
+
+test('nativeResolveMediaItem returns pageThumbnail and pageDescription even when page has no direct stream', async () => {
+  const mockClient: NativeHttpClient = {
+    async request(options) {
+      return {
+        status: 200,
+        url: options.url,
+        headers: { 'Content-Type': 'text/html' },
+        data: `
+          <html>
+            <head>
+              <title>Poster Only Page</title>
+              <meta property="og:image" content="https://cdn.example.com/posters/only.jpg" />
+              <meta property="og:description" content="Poster detail summary." />
+            </head>
+            <body><h1>Poster Only Page</h1></body>
+          </html>
+        `,
+      };
+    },
+  };
+
+  const resolved = await nativeResolveMediaItem(
+    { url: 'https://cinema.example.com/watch/poster-only', mp4Only: true },
+    undefined,
+    mockClient
+  );
+
+  assert.equal(resolved.success, true);
+  assert.equal(resolved.bestItem, null);
+  assert.equal(resolved.pageThumbnail, 'https://cdn.example.com/posters/only.jpg');
+  assert.equal(resolved.pageDescription, 'Poster detail summary.');
+});
+

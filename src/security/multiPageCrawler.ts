@@ -184,6 +184,7 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
   }
 
   const allItems: MediaItem[] = [];
+  const itemIndexByStreamKey = new Map<string, number>();
   const pagesCrawled: CrawledPageReport[] = [];
   const siteCategoriesMap = new Map<string, SiteCategory>();
   const registerSiteCategory = (cat: SiteCategory) => {
@@ -228,8 +229,10 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
           checkRes.detectedFilename || ''
         );
       if (verifiedDirect && allowDirect) {
+        const directKey = verifiedDirect.streamUrl.split('#')[0];
+        itemIndexByStreamKey.set(directKey, allItems.length);
         allItems.push(verifiedDirect);
-        seenStreams.add(verifiedDirect.streamUrl.split('#')[0]);
+        seenStreams.add(directKey);
       }
       pagesCrawled.push({
         url: checkRes.finalUrl,
@@ -396,10 +399,48 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
           }
         }
         const key = item.streamUrl.split('#')[0];
-        if (!seenStreams.has(key)) {
+        const existingIdx = itemIndexByStreamKey.get(key);
+        if (existingIdx !== undefined) {
+          const prev = allItems[existingIdx];
+          const prevCats = prev.siteCategories && prev.siteCategories.length > 0
+            ? prev.siteCategories
+            : prev.siteCategory
+            ? [prev.siteCategory]
+            : [];
+          const nextCats = item.siteCategories && item.siteCategories.length > 0
+            ? item.siteCategories
+            : item.siteCategory
+            ? [item.siteCategory]
+            : [];
+          const mergedCats = Array.from(new Set([...prevCats, ...nextCats]));
+          const prevIsGeneric = !prev.siteCategory || /^(?:latest|recent|new|home|featured|all|videos|general)$/i.test(prev.siteCategory.trim());
+          const nextIsSpecific = Boolean(item.siteCategory) && !/^(?:latest|recent|new|home|featured|all|videos|general)$/i.test(item.siteCategory!.trim());
+          const preferredCat = prevIsGeneric && nextIsSpecific ? item.siteCategory : (prev.siteCategory || item.siteCategory);
+          const preferredCatUrl = preferredCat === item.siteCategory
+            ? (item.siteCategoryUrl || prev.siteCategoryUrl)
+            : (prev.siteCategoryUrl || item.siteCategoryUrl);
+
+          allItems[existingIdx] = {
+            ...prev,
+            thumbnail: prev.thumbnail || item.thumbnail,
+            backdrop: prev.backdrop || item.backdrop || prev.thumbnail || item.thumbnail,
+            previewVideoUrl: prev.previewVideoUrl || item.previewVideoUrl,
+            duration: prev.duration || item.duration,
+            durationFormatted: prev.durationFormatted || item.durationFormatted,
+            description: prev.description || item.description,
+            siteCategory: preferredCat,
+            siteCategoryUrl: preferredCatUrl,
+            siteCategories: mergedCats.length > 0 ? mergedCats : prev.siteCategories,
+          };
+        } else if (!seenStreams.has(key)) {
           seenStreams.add(key);
+          itemIndexByStreamKey.set(key, allItems.length);
           allItems.push(item);
           newFound++;
+        } else {
+          // Was seen in a previous pagination batch; still include so dedupeVideoItems can enrich client library
+          itemIndexByStreamKey.set(key, allItems.length);
+          allItems.push(item);
         }
       }
 

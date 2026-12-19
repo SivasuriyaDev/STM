@@ -44,6 +44,7 @@ import {
   filterVideoOnlyItems,
   dedupeVideoItems,
   mergeStage3PlayLink,
+  mergeStage3PageMetadata,
   planCatalogItemsToResolve,
   computeLibraryStats,
   mergeDiscoveredCategories,
@@ -386,12 +387,12 @@ export default function App() {
       signal: AbortSignal
     ): Promise<MediaItem[]> => {
       let currentLibrary = initialSourceLibrary;
-      const toResolve = planCatalogItemsToResolve(currentLibrary, source.id, 30);
+      const toResolve = planCatalogItemsToResolve(currentLibrary, source.id, 80);
       if (toResolve.length === 0) return currentLibrary;
 
       let attachedCount = 0;
       const totalLinks = toResolve.length;
-      const BATCH_SIZE = 2;
+      const BATCH_SIZE = 3;
 
       for (let i = 0; i < totalLinks; i += BATCH_SIZE) {
         if (stopFlagRef.current || signal.aborted) break;
@@ -402,7 +403,7 @@ export default function App() {
           sourceId: source.id,
           sourceName: source.name,
           step: 3,
-          stage: `3/3 Attaching video play link ${i + 1}/${totalLinks}: ${batch[0].title}`,
+          stage: `3/3 Syncing play link & thumbnail ${i + 1}/${totalLinks}: ${batch[0].title}`,
           pagesCrawled: pagesCrawledCount,
           categoriesFound: discoveredCatCount,
           loadedCategories: discoveredCatCount,
@@ -418,7 +419,14 @@ export default function App() {
         const resolvedBatch = await Promise.all(
           batch.map(async (catalogItem) => {
             const detailUrl = catalogItem.detailPageUrl || catalogItem.streamUrl;
-            if (!detailUrl) return { catalogItem, best: null as MediaItem | null, items: [] as MediaItem[] };
+            if (!detailUrl) {
+              return {
+                catalogItem,
+                best: null as MediaItem | null,
+                items: [] as MediaItem[],
+                pageMeta: {} as { thumbnail?: string; previewVideoUrl?: string; description?: string },
+              };
+            }
             try {
               const res = await resolveItemRequest(
                 {
@@ -434,24 +442,52 @@ export default function App() {
                 catalogItem,
                 best: res?.success ? (res.bestItem as MediaItem | null) : null,
                 items: Array.isArray(res?.items) ? (res.items as MediaItem[]) : [],
+                pageMeta: {
+                  thumbnail: res?.pageThumbnail,
+                  previewVideoUrl: res?.pagePreviewVideoUrl,
+                  description: res?.pageDescription,
+                },
               };
             } catch (err) {
               if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
                 throw err;
               }
-              return { catalogItem, best: null as MediaItem | null, items: [] as MediaItem[] };
+              return {
+                catalogItem,
+                best: null as MediaItem | null,
+                items: [] as MediaItem[],
+                pageMeta: {} as { thumbnail?: string; previewVideoUrl?: string; description?: string },
+              };
             }
           })
         );
 
+        const batchUpdates: MediaItem[] = [];
         for (const entry of resolvedBatch) {
-          if (!entry.best) continue;
-          const merged = mergeStage3PlayLink(currentLibrary, entry.catalogItem, entry.best, entry.items);
-          if (merged.attached) {
-            attachedCount++;
-            currentLibrary = merged.updated;
-            setMediaList((prev) => mergeStage3PlayLink(prev, entry.catalogItem, entry.best, entry.items).updated);
+          if (entry.best) {
+            const enrichedBest: MediaItem = {
+              ...entry.best,
+              thumbnail: entry.best.thumbnail || entry.pageMeta.thumbnail || '',
+              previewVideoUrl: entry.best.previewVideoUrl || entry.pageMeta.previewVideoUrl,
+              description: entry.best.description || entry.pageMeta.description || '',
+            };
+            const merged = mergeStage3PlayLink(currentLibrary, entry.catalogItem, enrichedBest, entry.items);
+            if (merged.attached && merged.attachedItem) {
+              attachedCount++;
+              currentLibrary = merged.updated;
+              batchUpdates.push(merged.attachedItem);
+            }
+          } else if (entry.pageMeta.thumbnail || entry.pageMeta.previewVideoUrl || entry.pageMeta.description) {
+            const metaMerged = mergeStage3PageMetadata(currentLibrary, entry.catalogItem, entry.pageMeta);
+            if (metaMerged.changed && metaMerged.updatedItem) {
+              currentLibrary = metaMerged.updated;
+              batchUpdates.push(metaMerged.updatedItem);
+            }
           }
+        }
+
+        if (batchUpdates.length > 0) {
+          setMediaList((prev) => dedupeVideoItems(prev, batchUpdates));
         }
       }
 
@@ -860,11 +896,27 @@ export default function App() {
     });
     const best: MediaItem | null = data?.bestItem || null;
     if (data?.success && best) {
+      const enrichedBest: MediaItem = {
+        ...best,
+        thumbnail: best.thumbnail || data.pageThumbnail || '',
+        previewVideoUrl: best.previewVideoUrl || data.pagePreviewVideoUrl,
+        description: best.description || data.pageDescription || '',
+      };
       const variants: MediaItem[] = Array.isArray(data.items) ? data.items : [];
-      const merged = mergeStage3PlayLink(mediaListRef.current, item, best, variants);
+      const merged = mergeStage3PlayLink(mediaListRef.current, item, enrichedBest, variants);
       if (merged.attached && merged.attachedItem) {
-        setMediaList((prev) => mergeStage3PlayLink(prev, item, best, variants).updated);
+        setMediaList((prev) => mergeStage3PlayLink(prev, item, enrichedBest, variants).updated);
         return merged.attachedItem;
+      }
+    } else if (data?.success && (data.pageThumbnail || data.pagePreviewVideoUrl || data.pageDescription)) {
+      const pageMeta = {
+        thumbnail: data.pageThumbnail,
+        previewVideoUrl: data.pagePreviewVideoUrl,
+        description: data.pageDescription,
+      };
+      const metaMerged = mergeStage3PageMetadata(mediaListRef.current, item, pageMeta);
+      if (metaMerged.changed) {
+        setMediaList((prev) => mergeStage3PageMetadata(prev, item, pageMeta).updated);
       }
     }
     return null;

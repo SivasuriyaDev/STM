@@ -18,6 +18,7 @@ import {
   isMp4VideoUrlOrFile,
   hasDownloadSymbolOrHint,
   extractCatalogContentItems,
+  extractPageVisualMetadata,
   normalizeCategoryName,
   inferCategoryFromUrl,
   extractSiteCategories,
@@ -1223,3 +1224,150 @@ test('extractCatalogContentItems and discoverCrawlLinks never convert pagination
   assert.ok(links.detailLinks.includes('https://ott.example.org/watch/98765'));
   assert.ok(links.detailLinks.includes('https://ott.example.org/watch/after-pagination'));
 });
+
+test('extractCatalogContentItems attaches 50/50 thumbnails across eager, lazy-data, noscript, css-bg, reverse-sibling, and JSON-LD cards without leaking listing og:image', () => {
+  const cards: string[] = [];
+
+  // Cards 1-3: Standard eager <img src>
+  for (let i = 1; i <= 3; i++) {
+    cards.push(`
+      <article class="video-card">
+        <a href="/watch/vid-${i}">
+          <img src="https://cdn.streamhub.org/thumbs/thumb-${i}.jpg" alt="Action Video ${i}" />
+          <h3>Action Video ${i}</h3>
+        </a>
+      </article>
+    `);
+  }
+
+  // Cards 4-15: Placeholder data:image/gif or lazy data-* attributes + overlay <span class="icon">
+  for (let i = 4; i <= 15; i++) {
+    const attrName = i % 3 === 0 ? 'data-thumb-url' : i % 2 === 0 ? 'data-src-webp' : 'data-src';
+    cards.push(`
+      <div class="group relative overflow-hidden">
+        <a href="/watch/vid-${i}">
+          <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" ${attrName}="https://cdn.streamhub.org/thumbs/thumb-${i}.webp" alt="Sci-Fi Video ${i}" />
+          <span class="icon play-overlay"><svg></svg></span>
+        </a>
+        <div><a href="/watch/vid-${i}">Sci-Fi Video ${i}</a></div>
+      </div>
+    `);
+  }
+
+  // Cards 16-25: Lazy <noscript> fallback poster images inside plain <li> wrappers
+  for (let i = 16; i <= 25; i++) {
+    cards.push(`
+      <li class="item-tile">
+        <a href="/watch/vid-${i}">
+          <img src="/assets/blank-placeholder.png" />
+          <noscript><img src="https://cdn.streamhub.org/thumbs/thumb-${i}.jpg" alt="Drama Video ${i}" /></noscript>
+          <span>Drama Video ${i}</span>
+        </a>
+      </li>
+    `);
+  }
+
+  // Cards 26-35: CSS inline background: url(...) on nested plain Tailwind divs
+  for (let i = 26; i <= 35; i++) {
+    cards.push(`
+      <div class="flex flex-col gap-2">
+        <div class="aspect-video w-full" style="background: url('https://cdn.streamhub.org/thumbs/thumb-${i}.jpg') center/cover no-repeat">
+          <a href="/watch/vid-${i}">&nbsp;</a>
+        </div>
+        <div class="px-1">
+          <h3><a href="/watch/vid-${i}">Thriller Video ${i}</a></h3>
+        </div>
+      </div>
+    `);
+  }
+
+  // Cards 36-45: Title anchor appears BEFORE sibling thumbnail anchor inside plain card container
+  for (let i = 36; i <= 45; i++) {
+    cards.push(`
+      <div class="rounded border">
+        <div class="title-wrap"><h3><a href="/watch/vid-${i}">Documentary Video ${i}</a></h3></div>
+        <a href="/watch/vid-${i}">
+          <img data-img="https://cdn.streamhub.org/thumbs/thumb-${i}.jpg" alt="Documentary Video ${i}" />
+        </a>
+      </div>
+    `);
+  }
+
+  // Cards 46-50: Text-only cards enriched via JSON-LD ItemList
+  const jsonLdItems: Array<Record<string, unknown>> = [];
+  for (let i = 46; i <= 50; i++) {
+    cards.push(`
+      <div class="text-only-row">
+        <a href="/watch/vid-${i}">Special Documentary ${i}</a>
+      </div>
+    `);
+    jsonLdItems.push({
+      '@type': 'VideoObject',
+      url: `https://streamhub.org/watch/vid-${i}`,
+      name: `Special Documentary ${i}`,
+      thumbnailUrl: `https://cdn.streamhub.org/thumbs/thumb-${i}.jpg`,
+      duration: 'PT12M30S',
+    });
+  }
+
+  const html = `
+    <html>
+      <head>
+        <meta property="og:image" content="https://cdn.streamhub.org/site-banner-generic.jpg" />
+        <script type="application/ld+json">${JSON.stringify({
+          '@context': 'https://schema.org',
+          '@type': 'ItemList',
+          itemListElement: jsonLdItems,
+        })}</script>
+      </head>
+      <body>
+        <section>
+          <h2>Featured Library</h2>
+          ${cards.join('\n')}
+        </section>
+      </body>
+    </html>
+  `;
+
+  const extracted = extractMediaFromHtml(html, 'https://streamhub.org/videos/', {
+    mp4Only: false,
+    includeCatalog: true,
+  });
+
+  assert.equal(extracted.length, 50);
+  for (let i = 1; i <= 50; i++) {
+    const match = extracted.find((item) => item.streamUrl === `https://streamhub.org/watch/vid-${i}`);
+    assert.ok(match, `Missing extracted item #${i}`);
+    assert.ok(match.thumbnail, `Missing thumbnail on item #${i}`);
+    assert.notEqual(
+      match.thumbnail,
+      'https://cdn.streamhub.org/site-banner-generic.jpg',
+      `Item #${i} leaked listing-page og:image`
+    );
+    assert.ok(
+      match.thumbnail.includes(`thumb-${i}.`),
+      `Item #${i} received wrong thumbnail: ${match.thumbnail}`
+    );
+  }
+});
+
+test('extractPageVisualMetadata retrieves detail-page poster, preview clip, and description', () => {
+  const detailHtml = `
+    <html>
+      <head>
+        <meta property="og:title" content="Deep Reef 4K" />
+        <meta property="og:image" content="https://cdn.streamhub.org/posters/deep-reef.jpg" />
+        <meta property="og:description" content="Explore coral reefs in ultra HD." />
+      </head>
+      <body>
+        <div class="player-shell" data-preview="https://cdn.streamhub.org/previews/deep-reef.mp4"></div>
+      </body>
+    </html>
+  `;
+
+  const meta = extractPageVisualMetadata(detailHtml, 'https://streamhub.org/watch/deep-reef');
+  assert.equal(meta.thumbnail, 'https://cdn.streamhub.org/posters/deep-reef.jpg');
+  assert.equal(meta.previewVideoUrl, 'https://cdn.streamhub.org/previews/deep-reef.mp4');
+  assert.equal(meta.description, 'Explore coral reefs in ultra HD.');
+});
+

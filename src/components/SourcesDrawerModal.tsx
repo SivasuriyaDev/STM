@@ -384,12 +384,14 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {onAttachSourceLinks && liveStats.catalogPending > 0 && (
+                    {onAttachSourceLinks &&
+                      (liveStats.catalogPending > 0 ||
+                        (liveStats.totalTitles > 0 && liveStats.withThumbnails < liveStats.totalTitles)) && (
                       <button
                         type="button"
                         onClick={() => onAttachSourceLinks(source)}
                         disabled={isBusy}
-                        title={`Find & attach play links (${liveStats.catalogPending} remaining)`}
+                        title={`Sync play links & thumbnails (${liveStats.catalogPending} links pending)`}
                         aria-label={`Attach play links for ${source.name}`}
                         className="h-9 px-2.5 rounded-lg bg-[#1d7bf5]/20 hover:bg-[#1d7bf5]/35 text-[#7ec2ff] text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                       >

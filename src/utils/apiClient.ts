@@ -72,8 +72,12 @@ export function canUseImageProxy(): boolean {
   return !isNativeAndroidApp() || Boolean(getApiBaseUrl());
 }
 
-export function buildImageProxyUrl(targetUrl: string): string {
-  return apiUrl(`/api/image-proxy?url=${encodeURIComponent(targetUrl)}`);
+export function buildImageProxyUrl(targetUrl: string, refererUrl?: string): string {
+  const params = new URLSearchParams({ url: targetUrl });
+  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    params.set('ref', refererUrl);
+  }
+  return apiUrl(`/api/image-proxy?${params.toString()}`);
 }
 
 export function canUseMediaProxy(): boolean {

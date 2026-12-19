@@ -63,15 +63,18 @@ export const Header: React.FC<HeaderProps> = ({
           : 'bg-gradient-to-b from-[#070b14]/95 via-[#070b14]/75 to-transparent border-b border-transparent'
       }`}
     >
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
-        {/* Zone 1: Single-line Brand Wordmark */}
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 h-14 sm:h-16 flex items-center justify-between gap-3 sm:gap-8">
+        {/* Zone 1: Single-line Brand Wordmark (auto-hides on narrow mobile while searching) */}
         <button
           type="button"
           onClick={() => {
             setCurrentTab('home');
             setSearchQuery('');
+            setSearchOpen(false);
           }}
-          className="font-display text-lg sm:text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d7bf5] focus-visible:outline-offset-4 rounded"
+          className={`font-display text-lg sm:text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d7bf5] focus-visible:outline-offset-4 rounded ${
+            searchOpen || searchQuery ? 'hidden sm:block' : ''
+          }`}
         >
           Secure<span className="text-[#3b9eff]">Stream</span>
         </button>
@@ -104,17 +107,28 @@ export const Header: React.FC<HeaderProps> = ({
           })}
         </nav>
 
-        {/* Zone 3: Search Toggle + Single Primary Action (Sources) */}
-        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {/* Zone 3: Search Toggle + Security Actions + Websites */}
+        <div
+          className={`flex items-center gap-2 sm:gap-3 ${
+            searchOpen || searchQuery ? 'flex-1 sm:flex-none justify-end min-w-0' : 'shrink-0'
+          }`}
+        >
           {searchOpen || searchQuery ? (
-            <div className="flex items-center bg-[#0f1623] border border-white/15 rounded-lg px-2.5 h-9 sm:h-10 w-40 sm:w-56 lg:w-64 transition-all">
+            <div className="flex items-center bg-[#0f1623] border border-white/15 focus-within:border-[#1d7bf5] rounded-lg px-2.5 h-9 sm:h-10 flex-1 sm:flex-none sm:w-56 lg:w-64 min-w-0 transition-all">
               <Search className="w-4 h-4 text-slate-400 shrink-0 mr-2" />
               <input
                 ref={inputRef}
-                type="search"
+                type="text"
+                enterKeyHint="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search videos..."
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSearchQuery('');
+                    setSearchOpen(false);
+                  }
+                }}
+                placeholder="Search videos or playlists..."
                 aria-label="Search videos"
                 className="w-full bg-transparent text-xs sm:text-sm text-white placeholder:text-slate-400 focus:outline-none min-w-0"
               />

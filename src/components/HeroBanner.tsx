@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Play, Plus, Check, Globe, Pause } from 'lucide-react';
 import { MediaItem } from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from '../utils/safeUrl.ts';
+import { buildImageProxyUrl, canUseImageProxy } from '../utils/apiClient.ts';
 
 interface HeroBannerProps {
   items: MediaItem[];
@@ -28,6 +29,8 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   });
   const [previewReady, setPreviewReady] = useState(false);
   const [previewFailed, setPreviewFailed] = useState(false);
+  const [backdropFailed, setBackdropFailed] = useState(false);
+  const [useProxyBackdrop, setUseProxyBackdrop] = useState(false);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -36,6 +39,8 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   useEffect(() => {
     setPreviewReady(false);
     setPreviewFailed(false);
+    setBackdropFailed(false);
+    setUseProxyBackdrop(false);
   }, [activeIndex]);
 
   useEffect(() => {
@@ -49,7 +54,12 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   if (slides.length === 0) return null;
 
   const media = slides[activeIndex] || slides[0];
-  const backdropSrc = getSafeMediaUrl(media.backdrop || media.thumbnail);
+  const rawBackdropSrc = getSafeMediaUrl(media.backdrop || media.thumbnail);
+  const backdropSrc = rawBackdropSrc
+    ? useProxyBackdrop && canUseImageProxy()
+      ? buildImageProxyUrl(rawBackdropSrc)
+      : rawBackdropSrc
+    : '';
   const explicitPreviewUrl = media.previewVideoUrl ? getSafePreviewVideoUrl(media) : '';
   const showAmbientVideo = previewEnabled && Boolean(explicitPreviewUrl) && !previewFailed;
   const inWatchlist = watchlistIds.has(media.id);
@@ -63,18 +73,27 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   if (media.durationFormatted && media.durationFormatted !== 'PREVIEW') metaParts.push(media.durationFormatted);
   if (media.sourceName) metaParts.push(media.sourceName);
 
+  const handleBackdropError = () => {
+    if (!useProxyBackdrop && rawBackdropSrc && canUseImageProxy()) {
+      setUseProxyBackdrop(true);
+    } else {
+      setBackdropFailed(true);
+    }
+  };
+
   return (
     <section
       aria-label="Featured Video"
       className="relative w-full min-h-[380px] sm:min-h-[470px] lg:min-h-[540px] bg-[#070b14] flex flex-col justify-end overflow-hidden"
     >
       {/* Full-bleed Widescreen Backdrop */}
-      {backdropSrc ? (
+      {backdropSrc && !backdropFailed ? (
         <img
           key={backdropSrc}
           src={backdropSrc}
           alt={media.title}
           referrerPolicy="no-referrer"
+          onError={handleBackdropError}
           className="absolute inset-0 w-full h-full object-cover object-center transition-opacity duration-700"
         />
       ) : (

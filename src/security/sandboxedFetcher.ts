@@ -552,3 +552,192 @@ export async function probeDownloadLink(
     };
   }
 }
+
+export interface SandboxedBinaryResponse {
+  statusCode: number;
+  contentType: string;
+  buffer: Buffer;
+  finalUrl: string;
+}
+
+/**
+ * Fetches binary image assets safely through SSRF validation, DNS pinning,
+ * and strict redirect re-validation, rejecting non-image payloads and oversized responses.
+ */
+export async function sandboxedFetchBinary(
+  targetUrl: string,
+  options: { timeoutMs?: number; maxSizeBytes?: number; maxRedirects?: number; userAgent?: string } = {}
+): Promise<SandboxedBinaryResponse> {
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(1000, Math.min(options.timeoutMs, 10000))
+      : 4500;
+  const maxSizeBytes =
+    typeof options.maxSizeBytes === 'number' && Number.isFinite(options.maxSizeBytes) && options.maxSizeBytes > 0
+      ? options.maxSizeBytes
+      : 3 * 1024 * 1024;
+  const maxRedirects =
+    typeof options.maxRedirects === 'number' && Number.isFinite(options.maxRedirects)
+      ? Math.max(0, Math.min(options.maxRedirects, 4))
+      : 3;
+
+  const startTime = Date.now();
+  const safeUserAgent = sanitizeHeaderValue(options.userAgent, DEFAULT_USER_AGENT, 256);
+  let currentUrl = targetUrl;
+  let redirectsRemaining = maxRedirects;
+
+  while (true) {
+    const validation = await validateUrlForScraping(currentUrl);
+    if (!validation.isSafe || !validation.sanitizedUrl || !validation.resolvedIps?.length) {
+      throw new Error(`[SECURITY HARDENING] Image blocked: ${validation.error || 'unsafe target'}`);
+    }
+
+    const parsed = new URL(validation.sanitizedUrl);
+    const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    const isHttps = parsed.protocol === 'https:';
+    const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
+    const chosenIp = validation.resolvedIps[0];
+    const chosenFamily = chosenIp.includes(':') ? 6 : 4;
+    const remainingMs = timeoutMs - (Date.now() - startTime);
+    if (remainingMs <= 0) {
+      throw new Error('[EXECUTION TIMEOUT] Image fetch timed out');
+    }
+
+    const resData = await new Promise<{
+      statusCode: number;
+      contentType: string;
+      buffer: Buffer;
+      redirectLocation?: string;
+    }>((resolve, reject) => {
+      let settled = false;
+      const client = isHttps ? https : http;
+      const req = client.request(
+        {
+          hostname: normalizedHost,
+          port: targetPort,
+          path: parsed.pathname + parsed.search,
+          method: 'GET',
+          servername: isHttps ? normalizedHost : undefined,
+          headers: {
+            Host: parsed.host,
+            'User-Agent': safeUserAgent,
+            Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+            Referer: `${parsed.origin}/`,
+          },
+          timeout: remainingMs,
+          lookup: (_h, opts, cb) => {
+            if (opts && opts.all) cb(null, [{ address: chosenIp, family: chosenFamily }]);
+            else cb(null, chosenIp, chosenFamily);
+          },
+        },
+        (res) => {
+          const statusCode = res.statusCode || 200;
+          if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
+            res.resume();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({
+                statusCode,
+                contentType: '',
+                buffer: Buffer.alloc(0),
+                redirectLocation: Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location,
+              });
+            }
+            return;
+          }
+
+          const contentType = String(res.headers['content-type'] || '').toLowerCase();
+          if (statusCode >= 400) {
+            res.resume();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(`Upstream image HTTP ${statusCode}`));
+            }
+            return;
+          }
+          if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+            res.destroy();
+            req.destroy();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error('[SECURITY HARDENING] Upstream URL did not return an image'));
+            }
+            return;
+          }
+
+          let total = 0;
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > maxSizeBytes) {
+              res.destroy();
+              req.destroy();
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error('[RESOURCE EXHAUSTION] Image exceeded 3MB limit'));
+              }
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({
+                statusCode,
+                contentType: contentType || 'image/jpeg',
+                buffer: Buffer.concat(chunks),
+              });
+            }
+          });
+          res.on('error', (err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          });
+        }
+      );
+
+      const timer = setTimeout(() => {
+        req.destroy();
+        if (!settled) {
+          settled = true;
+          reject(new Error('[EXECUTION TIMEOUT] Image fetch timed out'));
+        }
+      }, remainingMs);
+
+      req.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      req.end();
+    });
+
+    if (resData.redirectLocation) {
+      if (redirectsRemaining <= 0) {
+        throw new Error('[SECURITY LIMIT] Too many image redirects');
+      }
+      currentUrl = new URL(resData.redirectLocation, validation.sanitizedUrl).toString();
+      redirectsRemaining--;
+      continue;
+    }
+
+    return {
+      statusCode: resData.statusCode,
+      contentType: resData.contentType,
+      buffer: resData.buffer,
+      finalUrl: validation.sanitizedUrl,
+    };
+  }
+}
+

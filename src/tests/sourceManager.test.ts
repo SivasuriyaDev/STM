@@ -163,3 +163,48 @@ test('dedupeVideoItems preserves previewVideoUrl when enriching an existing item
   assert.equal(merged[0].previewVideoUrl, 'https://cdn.a.org/previews/1.mp4');
 });
 
+test('dedupeVideoItems and buildCategoryShelves preserve multiple exact playlist memberships and upgrade generic labels', () => {
+  const s1 = { ...createSavedSource('https://ott.org/', 'ott.org', 'OTT Hub'), id: 's1' };
+  const cats: SiteCategory[] = [
+    { id: 'c1', name: 'Tamil Hits', slug: 'tamil-hits', url: 'https://ott.org/playlist/tamil-hits', itemCount: 1, source: 'url', sourceId: 's1', sourceName: 'OTT Hub' },
+    { id: 'c2', name: 'Weekend Mix', slug: 'weekend-mix', url: 'https://ott.org/playlist/weekend-mix', itemCount: 1, source: 'url', sourceId: 's1', sourceName: 'OTT Hub' },
+  ];
+  const homepageItem = makeVideo({
+    id: 'v1',
+    title: 'Ocean Song',
+    streamUrl: 'https://ott.org/watch/ocean',
+    siteCategory: 'Latest',
+    sourceId: 's1',
+    sourceName: 'OTT Hub',
+  });
+  const playlist1Item = makeVideo({
+    id: 'v2',
+    title: 'Ocean Song',
+    streamUrl: 'https://ott.org/watch/ocean',
+    siteCategory: 'Tamil Hits',
+    sourceId: 's1',
+    sourceName: 'OTT Hub',
+  });
+  const playlist2Item = makeVideo({
+    id: 'v3',
+    title: 'Ocean Song',
+    streamUrl: 'https://ott.org/watch/ocean',
+    siteCategory: 'Weekend Mix',
+    sourceId: 's1',
+    sourceName: 'OTT Hub',
+  });
+
+  const merged = dedupeVideoItems([homepageItem], [playlist1Item, playlist2Item]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].siteCategory, 'Tamil Hits');
+  assert.deepEqual(merged[0].siteCategories, ['Tamil Hits', 'Weekend Mix']);
+
+  const shelves = buildCategoryShelves(cats, merged, 'all');
+  const tamilShelf = shelves.find((s) => s.key === 's1::tamil-hits');
+  const weekendShelf = shelves.find((s) => s.key === 's1::weekend-mix');
+  assert.ok(tamilShelf && weekendShelf);
+  assert.equal(tamilShelf.items.length, 1);
+  assert.equal(weekendShelf.items.length, 1);
+});
+
+

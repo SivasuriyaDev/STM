@@ -68,6 +68,14 @@ export function apiUrl(path: string): string {
   return base ? `${base}${normalizedPath}` : normalizedPath;
 }
 
+export function canUseImageProxy(): boolean {
+  return !isNativeAndroidApp() || Boolean(getApiBaseUrl());
+}
+
+export function buildImageProxyUrl(targetUrl: string): string {
+  return apiUrl(`/api/image-proxy?url=${encodeURIComponent(targetUrl)}`);
+}
+
 export function isNativeAndroidApp(): boolean {
   try {
     if (typeof Capacitor?.isNativePlatform === 'function' && Capacitor.isNativePlatform()) {

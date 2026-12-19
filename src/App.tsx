@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { Home, LayoutGrid, Bookmark, Globe, Plus, Loader2, Square, Play, ExternalLink, AlertCircle } from 'lucide-react';
+import { Home, LayoutGrid, Bookmark, Globe, Plus, Loader2, Square, AlertCircle, Check } from 'lucide-react';
 import { Header, OttTab } from './components/Header.tsx';
 import { HeroBanner } from './components/HeroBanner.tsx';
 import { MediaCarousel } from './components/MediaCarousel.tsx';
+import { VideoPreviewSurface } from './components/VideoPreviewSurface.tsx';
 import { CategoriesView } from './components/CategoriesView.tsx';
 import { PlaylistsView } from './components/PlaylistsView.tsx';
 import { SourcesDrawerModal, SyncProgressState } from './components/SourcesDrawerModal.tsx';
@@ -70,6 +71,11 @@ function sanitizeStoredMediaItems(raw: unknown): MediaItem[] {
             : undefined,
         sourceUrl: getSafeMediaUrl(item.sourceUrl),
         streamUrl: getSafeMediaUrl(item.streamUrl),
+        siteCategories: Array.isArray(item.siteCategories)
+          ? item.siteCategories.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+          : item.siteCategory
+          ? [item.siteCategory]
+          : undefined,
         tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === 'string') : [],
       }))
   );
@@ -281,6 +287,19 @@ export default function App() {
     };
   }, [appLockConfig, isUnlocked, handleLockNow]);
 
+  // Global Escape key handler to cleanly dismiss open configuration modals
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isServerModalOpen) setIsServerModalOpen(false);
+      else if (isAppLockModalOpen) setIsAppLockModalOpen(false);
+      else if (isVpnModalOpen) setIsVpnModalOpen(false);
+      else if (isSourcesOpen) setIsSourcesOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isSourcesOpen, isVpnModalOpen, isAppLockModalOpen, isServerModalOpen]);
+
   // Persist to localStorage (remove keys when empty so Clear Saved Data leaves no remnants)
   useEffect(() => {
     try {
@@ -412,8 +431,8 @@ export default function App() {
         setSiteCategories((prev) => mergeDiscoveredCategories(prev, discoveredCats));
       }
 
-      // Step 2: Automatically load EVERY discovered category URL so no manual clicks are needed!
-      const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, 10);
+      // Step 2: Automatically load EVERY discovered playlist/category URL (prioritizing exact URL categories)
+      const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, 18);
 
       for (let i = 0; i < catsToLoad.length; i++) {
         if (stopFlagRef.current) break;
@@ -613,9 +632,10 @@ export default function App() {
       if (activeSourceFilter !== 'all' && item.sourceId !== activeSourceFilter) return false;
       if (!searchQuery.trim()) return true;
       const q = searchQuery.toLowerCase();
+      const catsText = (item.siteCategories?.join(' ') || item.siteCategory || '').toLowerCase();
       return (
         item.title.toLowerCase().includes(q) ||
-        (item.siteCategory || '').toLowerCase().includes(q) ||
+        catsText.includes(q) ||
         (item.sourceName || '').toLowerCase().includes(q) ||
         (item.description || '').toLowerCase().includes(q)
       );
@@ -734,49 +754,96 @@ export default function App() {
           <>
             {searchQuery.trim() ? (
               <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6">
-                <div className="space-y-1">
-                  <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
-                    Results for "{searchQuery}"
-                  </h1>
-                  <p className="text-sm text-slate-400 tabular-nums">
-                    {activeVideos.length} video{activeVideos.length === 1 ? '' : 's'}
-                  </p>
+                <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.07] pb-5">
+                  <div className="space-y-1">
+                    <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
+                      Results for "{searchQuery}"
+                    </h1>
+                    <p className="text-sm text-slate-400 tabular-nums">
+                      {activeVideos.length} video{activeVideos.length === 1 ? '' : 's'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="h-9 px-3.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+                  >
+                    Clear Search
+                  </button>
                 </div>
                 {activeVideos.length === 0 ? (
                   <p className="text-sm text-slate-400 py-10">No videos match your search.</p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
                     {activeVideos.map((item) => {
-                      const safeThumb = getSafeMediaUrl(item.thumbnail);
+                      const previewKey = `search::${item.id}`;
                       const safeUrl = getSafeMediaUrl(item.streamUrl);
                       const isExternal = item.playMode === 'external' || item.sourceKind === 'online-player';
+                      const inWatchlist = watchlistIds.has(item.id);
+                      const hasPreview = Boolean(item.previewVideoUrl);
                       const cardContent = (
                         <>
-                          <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-[#11192a] ring-1 ring-white/[0.06] group-hover:ring-white/30 transition-all">
-                            {safeThumb ? (
-                              <img src={safeThumb} alt={item.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
-                            ) : (
-                              <div className="w-full h-full bg-gradient-to-br from-[#16233b] to-[#0a0f1c] flex items-center justify-center">
-                                {isExternal ? <ExternalLink className="w-6 h-6 text-[#6db5ff]" /> : <Play className="w-6 h-6 text-white fill-white" />}
-                              </div>
-                            )}
-                          </div>
-                          <div className="pt-2.5 px-0.5 space-y-0.5">
-                            <h3 className="text-sm font-semibold text-white truncate">{item.title}</h3>
+                          <VideoPreviewSurface
+                            item={item}
+                            isActive={activePreviewId === previewKey}
+                            isExternal={isExternal}
+                          />
+                          <div className="pt-2.5 px-0.5 space-y-0.5 min-w-0">
+                            <h3 className="text-sm font-semibold text-slate-100 group-hover:text-white truncate">
+                              {item.title}
+                            </h3>
                             <p className="text-xs text-slate-400 truncate">
                               {[item.siteCategory || item.category, item.sourceName || ''].filter(Boolean).join(' · ')}
                             </p>
                           </div>
                         </>
                       );
-                      return isExternal && safeUrl ? (
-                        <a key={item.id} href={safeUrl} target="_blank" rel="noreferrer noopener" className="group block text-left">
-                          {cardContent}
-                        </a>
-                      ) : (
-                        <button key={item.id} type="button" onClick={() => handlePlayMedia(item)} className="group block w-full text-left cursor-pointer">
-                          {cardContent}
-                        </button>
+                      return (
+                        <div
+                          key={previewKey}
+                          className="relative group"
+                          onMouseEnter={() => {
+                            if (hasPreview) setActivePreviewId(previewKey);
+                          }}
+                          onMouseLeave={() => {
+                            if (activePreviewId === previewKey) setActivePreviewId(null);
+                          }}
+                        >
+                          {isExternal && safeUrl ? (
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noreferrer noopener"
+                              className="block text-left focus-visible:outline-2 focus-visible:outline-[#1d7bf5] focus-visible:outline-offset-4 rounded-xl"
+                            >
+                              {cardContent}
+                            </a>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handlePlayMedia(item)}
+                              className="block w-full text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d7bf5] focus-visible:outline-offset-4 rounded-xl"
+                            >
+                              {cardContent}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleToggleWatchlist(item);
+                            }}
+                            aria-label={inWatchlist ? `Remove ${item.title} from My List` : `Add ${item.title} to My List`}
+                            className={`absolute top-2 right-2 z-10 w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-md transition-opacity cursor-pointer ${
+                              inWatchlist
+                                ? 'bg-[#1d7bf5] text-white opacity-100'
+                                : 'bg-black/60 hover:bg-black/80 text-white sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100'
+                            }`}
+                          >
+                            {inWatchlist ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -976,6 +1043,12 @@ export default function App() {
 
         {currentTab === 'categories' && (
           <CategoriesView
+            savedSources={savedSources}
+            activeSourceFilter={activeSourceFilter}
+            onChangeSourceFilter={(id) => {
+              setSelectedCategoryKey(null);
+              setActiveSourceFilter(id);
+            }}
             sourceGroups={sourceGroups}
             shelves={categoryShelves}
             selectedKey={selectedCategoryKey}
@@ -995,10 +1068,13 @@ export default function App() {
         {currentTab === 'watchlist' && (
           <PlaylistsView
             watchlist={watchlist}
+            searchQuery={searchQuery}
             onPlay={handlePlayMedia}
             onRemoveFromWatchlist={(id) => setWatchlist((prev) => prev.filter((m) => m.id !== id))}
             onClearWatchlist={() => setWatchlist([])}
             onBrowseHome={() => setCurrentTab('home')}
+            activePreviewId={activePreviewId}
+            onActivatePreview={setActivePreviewId}
           />
         )}
       </main>

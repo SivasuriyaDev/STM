@@ -868,6 +868,155 @@ async function probeDownloadLink(targetUrl, options = {}) {
     };
   }
 }
+async function sandboxedFetchBinary(targetUrl, options = {}) {
+  const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) ? Math.max(1e3, Math.min(options.timeoutMs, 1e4)) : 4500;
+  const maxSizeBytes = typeof options.maxSizeBytes === "number" && Number.isFinite(options.maxSizeBytes) && options.maxSizeBytes > 0 ? options.maxSizeBytes : 3 * 1024 * 1024;
+  const maxRedirects = typeof options.maxRedirects === "number" && Number.isFinite(options.maxRedirects) ? Math.max(0, Math.min(options.maxRedirects, 4)) : 3;
+  const startTime = Date.now();
+  const safeUserAgent = sanitizeHeaderValue(options.userAgent, DEFAULT_USER_AGENT, 256);
+  let currentUrl = targetUrl;
+  let redirectsRemaining = maxRedirects;
+  while (true) {
+    const validation = await validateUrlForScraping(currentUrl);
+    if (!validation.isSafe || !validation.sanitizedUrl || !validation.resolvedIps?.length) {
+      throw new Error(`[SECURITY HARDENING] Image blocked: ${validation.error || "unsafe target"}`);
+    }
+    const parsed = new URL(validation.sanitizedUrl);
+    const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    const isHttps = parsed.protocol === "https:";
+    const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
+    const chosenIp = validation.resolvedIps[0];
+    const chosenFamily = chosenIp.includes(":") ? 6 : 4;
+    const remainingMs = timeoutMs - (Date.now() - startTime);
+    if (remainingMs <= 0) {
+      throw new Error("[EXECUTION TIMEOUT] Image fetch timed out");
+    }
+    const resData = await new Promise((resolve, reject) => {
+      let settled = false;
+      const client = isHttps ? https : http;
+      const req = client.request(
+        {
+          hostname: normalizedHost,
+          port: targetPort,
+          path: parsed.pathname + parsed.search,
+          method: "GET",
+          servername: isHttps ? normalizedHost : void 0,
+          headers: {
+            Host: parsed.host,
+            "User-Agent": safeUserAgent,
+            Accept: "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
+            Referer: `${parsed.origin}/`
+          },
+          timeout: remainingMs,
+          lookup: (_h, opts, cb) => {
+            if (opts && opts.all) cb(null, [{ address: chosenIp, family: chosenFamily }]);
+            else cb(null, chosenIp, chosenFamily);
+          }
+        },
+        (res) => {
+          const statusCode = res.statusCode || 200;
+          if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
+            res.resume();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({
+                statusCode,
+                contentType: "",
+                buffer: Buffer.alloc(0),
+                redirectLocation: Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location
+              });
+            }
+            return;
+          }
+          const contentType = String(res.headers["content-type"] || "").toLowerCase();
+          if (statusCode >= 400) {
+            res.resume();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(`Upstream image HTTP ${statusCode}`));
+            }
+            return;
+          }
+          if (contentType && !contentType.startsWith("image/") && !contentType.includes("octet-stream")) {
+            res.destroy();
+            req.destroy();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error("[SECURITY HARDENING] Upstream URL did not return an image"));
+            }
+            return;
+          }
+          let total = 0;
+          const chunks = [];
+          res.on("data", (chunk) => {
+            total += chunk.length;
+            if (total > maxSizeBytes) {
+              res.destroy();
+              req.destroy();
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error("[RESOURCE EXHAUSTION] Image exceeded 3MB limit"));
+              }
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({
+                statusCode,
+                contentType: contentType || "image/jpeg",
+                buffer: Buffer.concat(chunks)
+              });
+            }
+          });
+          res.on("error", (err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          });
+        }
+      );
+      const timer = setTimeout(() => {
+        req.destroy();
+        if (!settled) {
+          settled = true;
+          reject(new Error("[EXECUTION TIMEOUT] Image fetch timed out"));
+        }
+      }, remainingMs);
+      req.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      req.end();
+    });
+    if (resData.redirectLocation) {
+      if (redirectsRemaining <= 0) {
+        throw new Error("[SECURITY LIMIT] Too many image redirects");
+      }
+      currentUrl = new URL(resData.redirectLocation, validation.sanitizedUrl).toString();
+      redirectsRemaining--;
+      continue;
+    }
+    return {
+      statusCode: resData.statusCode,
+      contentType: resData.contentType,
+      buffer: resData.buffer,
+      finalUrl: validation.sanitizedUrl
+    };
+  }
+}
 
 // src/services/mediaCategorizer.ts
 function categorizeMedia(title, description = "", durationSeconds = 0, streamUrl = "") {
@@ -963,14 +1112,125 @@ var PREVIEW_VIDEO_ATTRS = [
   "data-preview",
   "data-preview-url",
   "data-preview-mp4",
+  "data-preview-webm",
   "data-video-preview",
   "data-hover-video",
   "data-trailer",
+  "data-teaser",
   "data-clip",
   "data-src-mp4",
+  "data-src-webm",
+  "data-video-src",
+  "data-video",
+  "data-mp4",
   "data-mediabook",
   "data-webm"
 ];
+var LAZY_IMG_ATTRS = [
+  "data-src",
+  "data-lazy-src",
+  "data-lazy",
+  "data-original",
+  "data-thumb",
+  "data-thumbnail",
+  "data-poster",
+  "data-image",
+  "data-echo",
+  "data-ll-src",
+  "data-srcset",
+  "srcset",
+  "src",
+  "data-bg",
+  "data-background",
+  "data-background-image"
+];
+var PLACEHOLDER_IMG_RE = /^(?:data:|blob:)|(?:blank\.gif|spacer\.gif|transparent\.png|pixel\.(?:gif|png)|placeholder|no[-_]?image|default[-_]?thumb|loading\.(?:gif|svg)|1x1\.(?:gif|png))/i;
+function isPlaceholderImageCandidate(raw) {
+  if (!raw) return true;
+  const trimmed = decodeHtmlEntities(raw).trim();
+  if (!trimmed) return true;
+  return PLACEHOLDER_IMG_RE.test(trimmed);
+}
+function firstSrcFromSrcset(raw) {
+  const parts = raw.split(",");
+  for (const part of parts) {
+    const candidate = part.trim().split(/\s+/)[0]?.trim();
+    if (candidate && !isPlaceholderImageCandidate(candidate)) {
+      return candidate;
+    }
+  }
+  return "";
+}
+function extractBackgroundImageUrl(attrsOrStyle) {
+  const m = /background(?:-image)?\s*:\s*url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(attrsOrStyle);
+  const candidate = m?.[1]?.trim() || "";
+  return candidate && !isPlaceholderImageCandidate(candidate) ? candidate : "";
+}
+function extractBestImageCandidateFromAttrs(attrs) {
+  if (!attrs) return "";
+  for (const attr of LAZY_IMG_ATTRS) {
+    const val = extractAttr(attrs, attr);
+    if (!val) continue;
+    const candidate = attr.includes("srcset") ? firstSrcFromSrcset(val) : decodeHtmlEntities(val).trim();
+    if (candidate && !isPlaceholderImageCandidate(candidate)) {
+      return candidate;
+    }
+  }
+  const styleVal = extractAttr(attrs, "style");
+  if (styleVal) {
+    const bg = extractBackgroundImageUrl(styleVal);
+    if (bg) return bg;
+  }
+  return "";
+}
+function extractBestImageFromSnippet(snippet, baseUrl) {
+  if (!snippet) return { rawImg: "", imgAttrs: "", safeThumb: "" };
+  const imgRe = /<img\b([^>]*)\/?>/gi;
+  let m;
+  while ((m = imgRe.exec(snippet)) !== null) {
+    const attrs = m[1] || "";
+    const candidate = extractBestImageCandidateFromAttrs(attrs);
+    if (!candidate) continue;
+    const clsAndSrc = `${extractAttr(attrs, "class") || ""} ${candidate}`;
+    if (SKIP_LOGO_RE.test(clsAndSrc)) continue;
+    const resolved = resolveSafeHttpUrl(candidate, baseUrl);
+    if (resolved) {
+      return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
+    }
+  }
+  const pictureSourceRe = /<source\b([^>]+)\/?>/gi;
+  let ps;
+  while ((ps = pictureSourceRe.exec(snippet)) !== null) {
+    const attrs = ps[1] || "";
+    const srcset = extractAttr(attrs, "data-srcset") || extractAttr(attrs, "srcset") || "";
+    const candidate = firstSrcFromSrcset(srcset);
+    if (candidate) {
+      const resolved = resolveSafeHttpUrl(candidate, baseUrl);
+      if (resolved) return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
+    }
+  }
+  const bgHolderRe = /<[^>]+(?:data-bg|data-background(?:-image)?|background-image|data-poster|data-thumb)[^>]*>/gi;
+  let bh;
+  while ((bh = bgHolderRe.exec(snippet)) !== null) {
+    const tag = bh[0];
+    if (SKIP_LOGO_RE.test(tag)) continue;
+    const candidate = extractBestImageCandidateFromAttrs(tag);
+    if (candidate) {
+      const resolved = resolveSafeHttpUrl(candidate, baseUrl);
+      if (resolved) return { rawImg: candidate, imgAttrs: tag, safeThumb: resolved };
+    }
+  }
+  const vidPosterRe = /<video\b([^>]+)>/gi;
+  let vp;
+  while ((vp = vidPosterRe.exec(snippet)) !== null) {
+    const poster = extractAttr(vp[1], "poster") || extractAttr(vp[1], "data-poster");
+    if (poster && !isPlaceholderImageCandidate(poster)) {
+      const resolved = resolveSafeHttpUrl(poster, baseUrl);
+      if (resolved) return { rawImg: poster, imgAttrs: vp[1], safeThumb: resolved };
+    }
+  }
+  return { rawImg: "", imgAttrs: "", safeThumb: "" };
+}
 var PREVIEW_VIDEO_JSON_KEYS = [
   "previewUrl",
   "preview_url",
@@ -1013,11 +1273,12 @@ function pickBestPreviewVideoUrl(candidates, baseUrl) {
   }
   return fallback;
 }
-function extractCardPreviewVideoUrl(anchorAttrs, imgAttrs, innerHtml, baseUrl) {
+function extractCardPreviewVideoUrl(anchorAttrs, imgAttrs, innerHtml, baseUrl, cardAttrs = "") {
   const candidates = [];
   for (const attr of PREVIEW_VIDEO_ATTRS) {
     candidates.push(extractAttr(anchorAttrs, attr));
     if (imgAttrs) candidates.push(extractAttr(imgAttrs, attr));
+    if (cardAttrs) candidates.push(extractAttr(cardAttrs, attr));
   }
   const videoTagRe = /<video\b([^>]*)>([\s\S]*?)<\/video>|<video\b([^>]*)\/?>/gi;
   let vMatch;
@@ -1226,12 +1487,15 @@ function hasDownloadSymbolOrHint(rawHtmlSnippet = "", text = "", href = "") {
   if (DOWNLOAD_LINK_HINT_RE.test(text) || DOWNLOAD_LINK_HINT_RE.test(href)) return true;
   return false;
 }
-var SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|next|prev|previous|more|load\s*more|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
+var SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|playlists?|channels?|next|prev|previous|more|load\s*more|view\s*all|see\s*all|show\s*all|watch\s*all|explore\s*all|all\s*categories|all\s*videos|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
 var SKIP_LOGO_RE = /\b(?:logo|brand|favicon|avatar|icon|sprite|banner-ad|ads?|spacer|pixel|placeholder)\b/i;
-var CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|genre|genres|tag|tags|section|sections|browse|collection|collections|series|show|shows|movie|movies|language|languages|type|topic|topics|channel|channels|playlist|playlists|catalog|list)\/([^/?#]+)/i;
-var CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|category|categories|genre|genres|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
-var SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized)$/i;
+var CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|cat|genre|genres|tag|tags|section|sections|browse|collection|collections|language|languages|topic|topics|channel|channels|playlist|playlists|pl|catalog|list|album|albums|video-category|movies-genre|c|g)\/([^/?#]+)/i;
+var CATEGORY_QUERY_KEYS = ["cat", "category", "genre", "playlist", "list", "tag", "channel", "collection", "album", "series", "type"];
+var CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|cats|cat-list|category|categories|genre|genres|genre-list|playlist|playlists|channel|channels|collections|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
+var SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized|view\s+all|see\s+all|show\s+all)$/i;
 var CATEGORY_PAGINATION_RE = /\b(?:newer|older|previous|prev|next)\s+(?:entries|posts|page|pages|videos|items)\b/i;
+var CARD_CONTAINER_OPEN_RE = /<(article|li|div)\b([^>]*)>/gi;
+var CARD_CONTAINER_CLASS_RE = /\b(?:card|item|video|movie|film|clip|post|thumb|thumbnail|tile|box|media|entry|episode|grid-item|playlist-item|reel)\b/i;
 function slugifyCategory(name) {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
 }
@@ -1242,7 +1506,7 @@ function normalizeCategoryName(raw) {
   if (!raw || typeof raw !== "string") return "";
   const cleanedRaw = cleanText(raw, 80);
   if (/:\s*$/.test(cleanedRaw)) return "";
-  let name = cleanedRaw.replace(/^(?:permanent\s+link\s+to|permalink\s+to|view\s+all\s+(?:posts|videos|items)\s+in|browse|explore|category:|genre:)\s+/i, "").replace(/\s*[\(\[]\s*\d[\d,\s]*[\)\]]\s*$/g, "").replace(/^[«‹<←•|]+\s*/g, "").replace(/\s*[»›>→•|]+$/g, "").replace(/\s+/g, " ").trim();
+  let name = cleanedRaw.replace(/^(?:permanent\s+link\s+to|permalink\s+to|view\s+all\s+(?:posts|videos|items)\s+in|browse|explore|category:|genre:|playlist:)\s+/i, "").replace(/\s+(?:view\s*all|see\s*all|show\s*all|watch\s*all|more\s*»?|»|→)$/i, "").replace(/\s*[\(\[]\s*\d[\d,\s]*[\)\]]\s*$/g, "").replace(/^[«‹<←•|]+\s*/g, "").replace(/\s*[»›>→•|]+$/g, "").replace(/\s+/g, " ").trim();
   if (!name || name.length < 2 || name.length > 48) return "";
   if (/^\d+$/.test(name)) return "";
   if (SKIP_CATALOG_TEXT_RE.test(name)) return "";
@@ -1254,16 +1518,35 @@ function normalizeCategoryName(raw) {
 function inferCategoryFromUrl(url) {
   if (!url) return void 0;
   try {
-    const pathname = new URL(url).pathname;
-    const match = CATEGORY_URL_SEGMENT_RE.exec(pathname);
-    if (!match || !match[1]) return void 0;
-    const decoded = safeDecode(match[1]);
-    if (!decoded || /^\d+$/.test(decoded) || decoded.length < 2) return void 0;
-    const pretty = normalizeCategoryName(toTitleCase(decoded));
-    return pretty || void 0;
+    const parsed = new URL(url);
+    const match = CATEGORY_URL_SEGMENT_RE.exec(parsed.pathname);
+    if (match && match[1]) {
+      const decoded = safeDecode(match[1]);
+      if (decoded && !/^\d+$/.test(decoded) && decoded.length >= 2) {
+        const pretty = normalizeCategoryName(toTitleCase(decoded));
+        if (pretty) return pretty;
+      }
+    }
+    for (const qKey of CATEGORY_QUERY_KEYS) {
+      const rawVal = parsed.searchParams.get(qKey);
+      if (!rawVal) continue;
+      const decoded = safeDecode(rawVal).trim();
+      if (!decoded || /^\d+$/.test(decoded) || decoded.length < 2 || decoded.length > 48) continue;
+      const pretty = normalizeCategoryName(toTitleCase(decoded));
+      if (pretty) return pretty;
+    }
+    return void 0;
   } catch {
     return void 0;
   }
+}
+function isCategoryOrPlaylistUrl(parsed) {
+  if (CATEGORY_URL_SEGMENT_RE.test(parsed.pathname)) return true;
+  for (const qKey of CATEGORY_QUERY_KEYS) {
+    const val = parsed.searchParams.get(qKey);
+    if (val && val.trim().length >= 2 && !/^\d+$/.test(val.trim())) return true;
+  }
+  return false;
 }
 function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   const categories = [];
@@ -1309,6 +1592,49 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
       source
     });
   };
+  const jsonLdRe = /<script\b[^>]*type=["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi;
+  let jMatch;
+  let jsonCount = 0;
+  while ((jMatch = jsonLdRe.exec(rawHtml)) !== null && jsonCount < 10 && categories.length < maxCategories) {
+    jsonCount++;
+    try {
+      const parsed = JSON.parse((jMatch[1] || "").trim());
+      const visitList = (node, depth = 0) => {
+        if (!node || depth > 5 || categories.length >= maxCategories) return;
+        if (Array.isArray(node)) {
+          for (const el of node.slice(0, 30)) visitList(el, depth + 1);
+          return;
+        }
+        if (typeof node !== "object") return;
+        const obj = node;
+        const rawType = Array.isArray(obj["@type"]) ? obj["@type"].join(" ") : String(obj["@type"] || "");
+        if (/\b(?:ItemList|MusicPlaylist|VideoGallery|CollectionPage|Series)\b/i.test(rawType)) {
+          const listName = typeof obj.name === "string" ? obj.name : "";
+          const listUrl = typeof obj.url === "string" ? obj.url : "";
+          if (listName && listUrl) {
+            addCategory(listName, listUrl, "url");
+          }
+        }
+        if (/\bListItem\b/i.test(rawType)) {
+          const itemObj = obj.item && typeof obj.item === "object" ? obj.item : void 0;
+          const itemName = (typeof obj.name === "string" ? obj.name : "") || (typeof itemObj?.name === "string" ? itemObj.name : "");
+          const itemUrl = (typeof obj.url === "string" ? obj.url : "") || (typeof itemObj?.["@id"] === "string" ? itemObj["@id"] : "");
+          if (itemName && itemUrl) {
+            try {
+              const p = new URL(resolveSafeHttpUrl(itemUrl, effectiveBase));
+              if (isCategoryOrPlaylistUrl(p)) addCategory(itemName, p.toString(), "url");
+            } catch {
+            }
+          }
+        }
+        if (obj["@graph"]) visitList(obj["@graph"], depth + 1);
+        if (obj.itemListElement) visitList(obj.itemListElement, depth + 1);
+        if (obj.mainEntity) visitList(obj.mainEntity, depth + 1);
+      };
+      visitList(parsed);
+    } catch {
+    }
+  }
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let aMatch;
   while ((aMatch = anchorRe.exec(sanitized)) !== null && categories.length < maxCategories) {
@@ -1327,8 +1653,10 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
       if (normalizeDomain(p.hostname) !== baseDomain) continue;
       if (isDirectMediaUrl(fetchUrl) || NON_HTML_EXT_RE.test(p.pathname) || SKIP_PATH_RE.test(p.pathname + p.search)) continue;
       if (PAGINATION_URL_RE.test(`${p.pathname}${p.search}`.toLowerCase())) continue;
-      if (CATEGORY_URL_SEGMENT_RE.test(p.pathname)) {
-        const label = cleanText(inner, 80) || inferCategoryFromUrl(fetchUrl) || "";
+      if (isCategoryOrPlaylistUrl(p)) {
+        const rawText = cleanText(inner, 80);
+        const inferred = inferCategoryFromUrl(fetchUrl) || "";
+        const label = normalizeCategoryName(rawText) ? rawText : inferred;
         addCategory(label, fetchUrl, "url");
       }
     } catch {
@@ -1370,11 +1698,106 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
       }
     }
   }
+  const selectRe = /<select\b([^>]*)>([\s\S]*?)<\/select>/gi;
+  let selMatch;
+  while ((selMatch = selectRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+    const selAttrs = `${extractAttr(selMatch[1], "name") || ""} ${extractAttr(selMatch[1], "id") || ""} ${extractAttr(selMatch[1], "class") || ""} ${extractAttr(selMatch[1], "aria-label") || ""}`;
+    const isCatSelect = /\b(?:cat|category|categories|genre|playlist|channel|filter|archive|sort)\b/i.test(selAttrs);
+    const optionRe = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
+    let optMatch;
+    while ((optMatch = optionRe.exec(selMatch[2])) !== null && categories.length < maxCategories) {
+      const val = extractAttr(optMatch[1], "value");
+      if (!val || val.startsWith("#") || val === "-1" || val === "0") continue;
+      const resolved = resolveSafeHttpUrl(val, effectiveBase);
+      if (!resolved) continue;
+      try {
+        const p = new URL(resolved);
+        if (normalizeDomain(p.hostname) !== baseDomain) continue;
+        if (isCatSelect || isCategoryOrPlaylistUrl(p)) {
+          const label = cleanText(optMatch[2], 50) || inferCategoryFromUrl(resolved) || "";
+          addCategory(label, resolved, isCategoryOrPlaylistUrl(p) ? "url" : "nav");
+        }
+      } catch {
+      }
+    }
+  }
+  const headingWithLinkRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>(?:\s*<a\b([^>]+)>([\s\S]*?)<\/a>)?/gi;
+  let hMatch;
+  while ((hMatch = headingWithLinkRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+    const hInner = hMatch[2] || "";
+    const inlineAnchor = /<a\b([^>]+)>([\s\S]*?)<\/a>/i.exec(hInner);
+    const rawHref = inlineAnchor ? extractAttr(inlineAnchor[1], "href") : hMatch[3] ? extractAttr(hMatch[3], "href") : void 0;
+    if (!rawHref || rawHref.startsWith("#")) continue;
+    const resolved = resolveSafeHttpUrl(rawHref, effectiveBase);
+    if (!resolved) continue;
+    try {
+      const p = new URL(resolved);
+      if (normalizeDomain(p.hostname) !== baseDomain) continue;
+      if (isDirectMediaUrl(resolved) || NON_HTML_EXT_RE.test(p.pathname) || SKIP_PATH_RE.test(p.pathname + p.search)) continue;
+      if (isCategoryOrPlaylistUrl(p) || hMatch[4] && /\b(?:view\s*all|see\s*all|more|all)\b/i.test(cleanText(hMatch[4], 40))) {
+        const headingText = hInner.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, (m) => {
+          const linkText = cleanText(m, 60);
+          return /\b(?:view\s*all|see\s*all|show\s*all|more)\b/i.test(linkText) ? "" : ` ${linkText} `;
+        });
+        const label = normalizeCategoryName(headingText) || inferCategoryFromUrl(resolved) || "";
+        if (label) addCategory(label, resolved, "url");
+      }
+    } catch {
+    }
+  }
   const selfCat = inferCategoryFromUrl(baseUrl);
   if (selfCat) {
     addCategory(selfCat, baseUrl, "url");
   }
   return categories;
+}
+function isInsideIgnoredChrome(pos, ignoredRanges) {
+  for (const [start, end] of ignoredRanges) {
+    if (pos >= start && pos <= end) return true;
+  }
+  return false;
+}
+function extractNearestCardContext(sanitizedHtml, anchorIndex, anchorLen) {
+  const windowStart = Math.max(0, anchorIndex - 1200);
+  const before = sanitizedHtml.slice(windowStart, anchorIndex);
+  let bestOpenPos = -1;
+  let bestTag = "";
+  let bestAttrs = "";
+  CARD_CONTAINER_OPEN_RE.lastIndex = 0;
+  let m;
+  while ((m = CARD_CONTAINER_OPEN_RE.exec(before)) !== null) {
+    const tag = m[1].toLowerCase();
+    const attrs = m[2] || "";
+    if (tag === "div" && !CARD_CONTAINER_CLASS_RE.test(attrs)) continue;
+    bestOpenPos = windowStart + m.index;
+    bestTag = tag;
+    bestAttrs = attrs;
+  }
+  if (bestOpenPos === -1 || !bestTag) {
+    return { snippet: "", containerAttrs: "" };
+  }
+  const afterLimit = Math.min(sanitizedHtml.length, anchorIndex + anchorLen + 1400);
+  const closeRe = new RegExp(`<\\/${bestTag}\\b`, "i");
+  const openTagRe = new RegExp(`<${bestTag}\\b`, "i");
+  const tail = sanitizedHtml.slice(anchorIndex + anchorLen, afterLimit);
+  const closeMatch = closeRe.exec(tail);
+  const endPos = closeMatch ? anchorIndex + anchorLen + closeMatch.index : afterLimit;
+  const candidateSlice = sanitizedHtml.slice(bestOpenPos, endPos);
+  if (candidateSlice.length > 2800) return { snippet: "", containerAttrs: "" };
+  const hrefSet = /* @__PURE__ */ new Set();
+  const hrefScan = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let hm;
+  while ((hm = hrefScan.exec(candidateSlice)) !== null) {
+    const h = (hm[1] || hm[2] || "").trim().split("#")[0];
+    if (h && !h.startsWith("#") && !CATEGORY_URL_SEGMENT_RE.test(h)) {
+      hrefSet.add(h);
+      if (hrefSet.size > 2) {
+        return { snippet: "", containerAttrs: "" };
+      }
+    }
+  }
+  void openTagRe;
+  return { snippet: candidateSlice, containerAttrs: bestAttrs };
 }
 function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
   const results = [];
@@ -1390,31 +1813,60 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
   } catch {
     return results;
   }
-  const seenDetailUrls = /* @__PURE__ */ new Set();
+  const ignoredRanges = [];
+  const chromeRe = /<(nav|footer)\b[^>]*>[\s\S]*?<\/\1>/gi;
+  let crMatch;
+  while ((crMatch = chromeRe.exec(sanitized)) !== null) {
+    ignoredRanges.push([crMatch.index, crMatch.index + crMatch[0].length]);
+  }
+  const byNormUrl = /* @__PURE__ */ new Map();
   const seenTitles = /* @__PURE__ */ new Set();
+  const orphanMediaByNormUrl = /* @__PURE__ */ new Map();
   const pageCategory = inferCategoryFromUrl(baseUrl);
   const sectionHeadings = [];
   const headingScanRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
   let hsMatch;
   while ((hsMatch = headingScanRe.exec(sanitized)) !== null) {
+    if (isInsideIgnoredChrome(hsMatch.index, ignoredRanges)) continue;
     const hInner = hsMatch[2] || "";
-    if (/<a\b/i.test(hInner)) continue;
-    const hName = normalizeCategoryName(hInner);
-    if (hName && hName.split(/\s+/).length <= 5) {
-      sectionHeadings.push({ index: hsMatch.index, name: hName });
+    const linkMatches = hInner.match(/<a\b/gi);
+    const hasHeadingImg = /<img\b/i.test(hInner);
+    const strippedForName = hInner.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_full, _aAttrs, linkInner) => {
+      const linkText = cleanText(linkInner, 60);
+      if (/^(?:view\s*all|see\s*all|show\s*all|watch\s*all|more|»|→)$/i.test(linkText)) return "";
+      return ` ${linkText} `;
+    });
+    const hName = normalizeCategoryName(strippedForName);
+    if (!hName || hName.split(/\s+/).length > 5 || hasHeadingImg) continue;
+    if (linkMatches && linkMatches.length === 1) {
+      const inlineHref = extractAttr(hInner, "href") || "";
+      const resolvedInline = inlineHref ? resolveSafeHttpUrl(inlineHref, effectiveBase) : "";
+      let isCategoryHref = false;
+      if (resolvedInline) {
+        try {
+          isCategoryHref = isCategoryOrPlaylistUrl(new URL(resolvedInline));
+        } catch {
+        }
+      }
+      const hasViewAll = /\b(?:view\s*all|see\s*all|show\s*all|more)\b/i.test(hInner);
+      if (!isCategoryHref && !hasViewAll) continue;
     }
+    const firstHref = extractAttr(hInner, "href");
+    const safeHeadingUrl = firstHref ? resolveSafeHttpUrl(firstHref, effectiveBase) : "";
+    sectionHeadings.push({ index: hsMatch.index, name: hName, url: safeHeadingUrl || void 0 });
   }
-  const getNearestSectionCategory = (pos) => {
+  const getNearestSection = (pos) => {
     let found;
     for (const h of sectionHeadings) {
-      if (h.index < pos) found = h.name;
+      if (h.index < pos) found = h;
       else break;
     }
     return found;
   };
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let match;
-  while ((match = anchorRe.exec(sanitized)) !== null && results.length < maxItems) {
+  while ((match = anchorRe.exec(sanitized)) !== null) {
+    if (isInsideIgnoredChrome(match.index, ignoredRanges)) continue;
     const attrs = match[1] || "";
     const inner = match[2] || "";
     const href = extractAttr(attrs, "href");
@@ -1435,55 +1887,86 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
     if (isDirectMediaUrl(fetchUrl) || NON_HTML_EXT_RE.test(parsed.pathname) || SKIP_PATH_RE.test(parsed.pathname + parsed.search)) continue;
     if (PAGINATION_URL_RE.test(`${parsed.pathname}${parsed.search}`.toLowerCase())) continue;
     const normKey = normalizeCrawlUrl(fetchUrl);
-    if (!normKey || normKey === basePathNorm || seenDetailUrls.has(normKey)) continue;
-    const imgMatch = /<img\b([^>]*)\/?>/i.exec(inner);
-    const imgAttrs = imgMatch?.[1] || "";
-    const rawImg = extractAttr(imgAttrs, "src") || extractAttr(imgAttrs, "data-src") || extractAttr(imgAttrs, "data-lazy-src") || extractAttr(imgAttrs, "data-original") || extractAttr(imgAttrs, "data-thumb");
-    const imgClassAndSrc = `${extractAttr(imgAttrs, "class") || ""} ${rawImg || ""}`;
-    if (rawImg && SKIP_LOGO_RE.test(imgClassAndSrc)) continue;
-    const imgAlt = cleanText(extractAttr(imgAttrs, "alt") || extractAttr(imgAttrs, "title") || "", 140);
+    if (!normKey || normKey === basePathNorm) continue;
+    const pathLower = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    if (isCategoryOrPlaylistUrl(parsed) && !MEDIA_PAGE_HINT_RE.test(pathLower.replace(CATEGORY_URL_SEGMENT_RE, ""))) {
+      continue;
+    }
+    let imgInfo = extractBestImageFromSnippet(inner, effectiveBase);
+    const hasLogoInside = /<img\b([^>]*)/i.test(inner) && SKIP_LOGO_RE.test(inner) && !imgInfo.safeThumb;
+    if (hasLogoInside) continue;
+    const cardCtx = extractNearestCardContext(sanitized, match.index, match[0].length);
+    if (!imgInfo.safeThumb && cardCtx.snippet) {
+      imgInfo = extractBestImageFromSnippet(cardCtx.snippet, effectiveBase);
+    }
+    const previewVideoUrl = extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, inner, effectiveBase, cardCtx.containerAttrs) || (cardCtx.snippet ? extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, cardCtx.snippet, effectiveBase, cardCtx.containerAttrs) : void 0);
+    const imgAlt = cleanText(extractAttr(imgInfo.imgAttrs, "alt") || extractAttr(imgInfo.imgAttrs, "title") || "", 140);
     const headingMatch = /<h[1-5]\b[^>]*>([\s\S]*?)<\/h[1-5]>/i.exec(inner);
     const headingText = headingMatch ? cleanText(headingMatch[1], 140) : "";
     const linkTitleAttr = cleanText(extractAttr(attrs, "title") || extractAttr(attrs, "aria-label") || "", 140);
     const rawInnerText = cleanText(inner, 140);
-    const pathLower = `${parsed.pathname}${parsed.search}`.toLowerCase();
-    if (/^\/(?:category|categories|genre|genres|tag|tags|author|archive|feed|comments)\//i.test(pathLower)) continue;
-    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText);
+    const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerText;
+    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
     const duration = clockMatch ? parseDurationValue(clockMatch[1]) : void 0;
     const cleanedInnerTitle = rawInnerText.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "").replace(/\s+/g, " ").trim();
     const cleanedLinkTitle = linkTitleAttr.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, "").trim();
     const rawCandidateTitle = headingText || cleanedInnerTitle || imgAlt || cleanedLinkTitle;
     const title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, "").trim();
-    if (!title || title.length < 3) continue;
+    if (!title || title.length < 3) {
+      if (imgInfo.safeThumb || previewVideoUrl || duration) {
+        const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
+        orphanMediaByNormUrl.set(normKey, {
+          thumbnail: prevOrphan.thumbnail || imgInfo.safeThumb || void 0,
+          previewVideoUrl: prevOrphan.previewVideoUrl || previewVideoUrl,
+          duration: prevOrphan.duration || duration
+        });
+      }
+      continue;
+    }
     if (SKIP_CATALOG_TEXT_RE.test(title)) continue;
     if (PAGINATION_TEXT_RE.test(title)) continue;
+    const orphan = orphanMediaByNormUrl.get(normKey);
+    const finalThumb = imgInfo.safeThumb || orphan?.thumbnail || "";
+    const finalPreview = previewVideoUrl || orphan?.previewVideoUrl;
+    const finalDuration = duration || orphan?.duration;
+    const existingItem = byNormUrl.get(normKey);
+    if (existingItem) {
+      if (headingText && headingText.length >= 3 && (!existingItem.title || existingItem.title === imgAlt || headingText.length > existingItem.title.length)) {
+        existingItem.title = headingText;
+      }
+      if (!existingItem.thumbnail && finalThumb) existingItem.thumbnail = finalThumb;
+      if (!existingItem.previewVideoUrl && finalPreview) existingItem.previewVideoUrl = finalPreview;
+      if (!existingItem.duration && finalDuration) existingItem.duration = finalDuration;
+      continue;
+    }
+    if (results.length >= maxItems) continue;
     const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
-    const hasRealThumb = Boolean(rawImg && resolveSafeHttpUrl(rawImg, effectiveBase));
-    if (!hasRealThumb && !headingMatch && !looksLikeMediaPage) continue;
+    if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage) continue;
     const titleKey = title.toLowerCase();
     if (seenTitles.has(titleKey)) continue;
-    seenDetailUrls.add(normKey);
     seenTitles.add(titleKey);
-    const siteCategory = pageCategory || inferCategoryFromUrl(fetchUrl) || getNearestSectionCategory(match.index);
-    const safeThumb = rawImg ? resolveSafeHttpUrl(rawImg, effectiveBase) : "";
-    const previewVideoUrl = extractCardPreviewVideoUrl(attrs, imgAttrs, inner, effectiveBase);
-    results.push({
+    const nearestSec = getNearestSection(match.index);
+    const siteCategory = pageCategory || inferCategoryFromUrl(fetchUrl) || nearestSec?.name;
+    const siteCategoryUrl = pageCategory ? baseUrl : nearestSec?.url;
+    const item = {
       streamUrl: fetchUrl,
       detailPageUrl: fetchUrl,
       mediaType: "video",
       format: "page",
       title,
       description: `Click preview to find & play .mp4 or embedded stream from ${parsed.hostname}`,
-      thumbnail: safeThumb || void 0,
-      previewVideoUrl,
-      duration,
+      thumbnail: finalThumb || void 0,
+      previewVideoUrl: finalPreview,
+      duration: finalDuration,
       resolution: detectResolution(`${title} ${fetchUrl}`),
       hasDownloadHint: hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower),
       siteCategory,
-      siteCategoryUrl: pageCategory ? baseUrl : void 0,
+      siteCategoryUrl,
       sourceKind: "catalog",
       playMode: "direct"
-    });
+    };
+    byNormUrl.set(normKey, item);
+    results.push(item);
   }
   return results;
 }
@@ -2103,6 +2586,7 @@ function extractMediaFromHtml(html, baseUrl, options = {}) {
       detailPageUrl: raw.detailPageUrl,
       hasDownloadHint: raw.hasDownloadHint,
       siteCategory: raw.siteCategory || inferCategoryFromUrl(baseUrl),
+      siteCategories: raw.siteCategory || inferCategoryFromUrl(baseUrl) ? [raw.siteCategory || inferCategoryFromUrl(baseUrl)] : void 0,
       siteCategoryUrl: raw.siteCategoryUrl || (inferCategoryFromUrl(baseUrl) ? baseUrl : void 0),
       uploadDate: raw.uploadDate || pageUploadDate,
       views: raw.views,
@@ -2408,7 +2892,7 @@ function discoverCrawlLinks(html, baseUrl, visitedUrls = /* @__PURE__ */ new Set
       }
       return;
     }
-    if (CATEGORY_URL_SEGMENT_RE.test(parsed.pathname)) {
+    if (isCategoryOrPlaylistUrl(parsed)) {
       if (categoryLinks.length < maxPerBucket) {
         seen.add(dedupeKey);
         categoryLinks.push(fetchUrl);
@@ -3498,6 +3982,27 @@ async function startServer() {
       });
     } catch {
       return res.status(500).json({ success: false, error: "Unable to verify download link safely" });
+    }
+  });
+  app.get("/api/image-proxy", checkApiRateLimit, async (req, res) => {
+    try {
+      const targetUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+      if (!targetUrl || targetUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: "Valid image URL is required" });
+      }
+      const imgRes = await sandboxedFetchBinary(targetUrl, {
+        timeoutMs: 4500,
+        maxSizeBytes: 3 * 1024 * 1024
+      });
+      const rawCt = (imgRes.contentType || "image/jpeg").split(";")[0].trim().toLowerCase();
+      const safeCt = /^image\/[a-z0-9.+-]+$/i.test(rawCt) && rawCt !== "image/svg+xml" ? rawCt : "image/jpeg";
+      res.setHeader("Content-Type", safeCt);
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Content-Security-Policy", "default-src 'none'");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      return res.status(200).send(imgRes.buffer);
+    } catch {
+      return res.status(404).end();
     }
   });
   app.post("/api/scraper/resolve-item", checkApiRateLimit, async (req, res) => {

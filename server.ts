@@ -2,7 +2,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { validateUrlForScraping } from './src/security/ssrfValidator.ts';
-import { sandboxedFetch, sanitizeHeaderValue, probeDownloadLink } from './src/security/sandboxedFetcher.ts';
+import { sandboxedFetch, sandboxedFetchBinary, sanitizeHeaderValue, probeDownloadLink } from './src/security/sandboxedFetcher.ts';
 import {
   formatFileSize,
   isMp4VideoUrlOrFile,
@@ -300,6 +300,33 @@ async function startServer() {
       });
     } catch {
       return res.status(500).json({ success: false, error: 'Unable to verify download link safely' });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: SSRF-Hardened Remote Image Thumbnail Proxy
+  // -------------------------------------------------------------
+  app.get('/api/image-proxy', checkApiRateLimit, async (req: Request, res: Response) => {
+    try {
+      const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!targetUrl || targetUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'Valid image URL is required' });
+      }
+      const imgRes = await sandboxedFetchBinary(targetUrl, {
+        timeoutMs: 4500,
+        maxSizeBytes: 3 * 1024 * 1024,
+      });
+      const rawCt = (imgRes.contentType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+      const safeCt = /^image\/[a-z0-9.+-]+$/i.test(rawCt) && rawCt !== 'image/svg+xml'
+        ? rawCt
+        : 'image/jpeg';
+      res.setHeader('Content-Type', safeCt);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Content-Security-Policy', "default-src 'none'");
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.status(200).send(imgRes.buffer);
+    } catch {
+      return res.status(404).end();
     }
   });
 

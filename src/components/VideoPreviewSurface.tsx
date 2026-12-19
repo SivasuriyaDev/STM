@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ExternalLink, Play } from 'lucide-react';
 import { MediaItem } from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from '../utils/safeUrl.ts';
+import { buildImageProxyUrl, canUseImageProxy } from '../utils/apiClient.ts';
 
 interface VideoPreviewSurfaceProps {
   item: MediaItem;
@@ -11,9 +12,8 @@ interface VideoPreviewSurfaceProps {
 }
 
 /**
- * Renders a video poster image and securely mounts a muted, looped inline <video>
- * preview ONLY while this card is actively hovered (desktop) or swiped into focus (mobile).
- * Automatically falls back to the static thumbnail if the clip fails to load.
+ * Renders a video poster image (with automatic proxy fallback on hotlink errors) and securely mounts
+ * a muted, looped inline <video> preview ONLY while this card is actively hovered (desktop) or swiped into focus (mobile).
  */
 export const VideoPreviewSurface: React.FC<VideoPreviewSurfaceProps> = ({
   item,
@@ -22,13 +22,24 @@ export const VideoPreviewSurface: React.FC<VideoPreviewSurfaceProps> = ({
   showDesktopPlayOverlay = true,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
+  const [useProxyThumb, setUseProxyThumb] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const safeThumb = getSafeMediaUrl(item.thumbnail);
+  const activeThumbSrc = safeThumb
+    ? useProxyThumb && canUseImageProxy()
+      ? buildImageProxyUrl(safeThumb)
+      : safeThumb
+    : '';
   const safePreviewUrl = getSafePreviewVideoUrl(item);
   const shouldPlayPreview = isActive && Boolean(safePreviewUrl) && !videoFailed;
+
+  useEffect(() => {
+    setImgFailed(false);
+    setUseProxyThumb(false);
+  }, [safeThumb, item.id]);
 
   useEffect(() => {
     if (!shouldPlayPreview) {
@@ -52,15 +63,23 @@ export const VideoPreviewSurface: React.FC<VideoPreviewSurfaceProps> = ({
     setVideoReady(false);
   }, [safePreviewUrl]);
 
+  const handleThumbError = () => {
+    if (!useProxyThumb && safeThumb && canUseImageProxy()) {
+      setUseProxyThumb(true);
+    } else {
+      setImgFailed(true);
+    }
+  };
+
   return (
     <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-[#11192a] ring-1 ring-white/[0.06] group-hover:ring-white/30 transition-all duration-200">
-      {safeThumb && !imgFailed ? (
+      {activeThumbSrc && !imgFailed ? (
         <img
-          src={safeThumb}
+          src={activeThumbSrc}
           alt={item.title}
           referrerPolicy="no-referrer"
           loading="lazy"
-          onError={() => setImgFailed(true)}
+          onError={handleThumbError}
           className={`w-full h-full object-cover transition-transform duration-300 ${
             shouldPlayPreview && videoReady ? 'scale-[1.03]' : 'group-hover:scale-[1.04]'
           }`}
@@ -85,7 +104,7 @@ export const VideoPreviewSurface: React.FC<VideoPreviewSurfaceProps> = ({
         <video
           ref={videoRef}
           src={safePreviewUrl}
-          poster={safeThumb && !imgFailed ? safeThumb : undefined}
+          poster={activeThumbSrc && !imgFailed ? activeThumbSrc : undefined}
           muted
           playsInline
           loop
@@ -126,8 +145,8 @@ export const VideoPreviewSurface: React.FC<VideoPreviewSurfaceProps> = ({
         </div>
       )}
 
-      {/* Center Play Affordance (hover on desktop when preview isn't already actively playing) */}
-      {showDesktopPlayOverlay && !(shouldPlayPreview && videoReady) && (
+      {/* Center Play Affordance (hover on desktop when poster image is active and preview isn't already playing) */}
+      {showDesktopPlayOverlay && Boolean(activeThumbSrc && !imgFailed) && !(shouldPlayPreview && videoReady) && (
         <div className="hidden sm:flex absolute inset-0 items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none">
           <div className="w-11 h-11 rounded-full bg-white/95 text-[#070b14] flex items-center justify-center shadow-xl transform scale-90 group-hover:scale-100 transition-transform duration-200">
             {isExternal ? (

@@ -35,6 +35,7 @@ export interface MediaItem {
   hasDownloadHint?: boolean;
   siteCategory?: string;
   siteCategoryUrl?: string;
+  siteCategories?: string[];
   sourceId?: string;
   sourceName?: string;
   uploadDate?: string;

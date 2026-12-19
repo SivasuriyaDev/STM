@@ -1050,7 +1050,85 @@ test('extractMediaFromHtml securely extracts previewVideoUrl clips and blocks un
   assert.equal(badHtmlItem.previewVideoUrl, undefined);
 });
 
+test('extractCatalogContentItems recovers lazy-loaded thumbnails, background-image posters, and sibling anchor titles/previews', () => {
+  const html = `
+    <html>
+      <body>
+        <article class="video-card" data-preview="https://cdn.example.org/previews/lazy-clip.mp4">
+          <a href="/watch/lazy-film">
+            <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="https://cdn.example.org/posters/lazy-film.jpg" alt="" />
+          </a>
+          <div class="card-body">
+            <h3><a href="/watch/lazy-film">Lazy Loaded Cinema</a></h3>
+            <span class="duration">08:15</span>
+          </div>
+        </article>
+        <div class="movie-item">
+          <a href="/watch/bg-poster">
+            <div class="poster" style="background-image: url('/thumbs/bg-poster.webp')"></div>
+            <h4>Background Poster Movie</h4>
+          </a>
+        </div>
+        <div class="video-item">
+          <a href="/watch/srcset-film">
+            <picture>
+              <source srcset="https://cdn.example.org/thumbs/srcset-720.jpg 720w, https://cdn.example.org/thumbs/srcset-1080.jpg 1080w" />
+              <img src="/images/placeholder.png" alt="Srcset Movie" />
+            </picture>
+            <h4>Srcset Film Title</h4>
+          </a>
+        </div>
+      </body>
+    </html>
+  `;
 
+  const items = extractCatalogContentItems(html, 'https://stream.example.org/');
+  const lazyItem = items.find((i) => i.title === 'Lazy Loaded Cinema');
+  const bgItem = items.find((i) => i.title === 'Background Poster Movie');
+  const srcsetItem = items.find((i) => i.title === 'Srcset Film Title');
 
+  assert.ok(lazyItem, 'should merge sibling image anchor and heading anchor');
+  assert.equal(lazyItem.thumbnail, 'https://cdn.example.org/posters/lazy-film.jpg');
+  assert.equal(lazyItem.previewVideoUrl, 'https://cdn.example.org/previews/lazy-clip.mp4');
+  assert.equal(lazyItem.duration, 495);
 
+  assert.ok(bgItem, 'should extract inline background-image poster');
+  assert.equal(bgItem.thumbnail, 'https://stream.example.org/thumbs/bg-poster.webp');
 
+  assert.ok(srcsetItem, 'should bypass placeholder img src and pick picture/srcset URL');
+  assert.equal(srcsetItem.thumbnail, 'https://cdn.example.org/thumbs/srcset-720.jpg');
+});
+
+test('extractSiteCategories discovers query-param playlists, select dropdowns, heading links, and JSON-LD playlists', () => {
+  const html = `
+    <html>
+      <head>
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "ItemList",
+            "name": "Editor Picks Playlist",
+            "url": "/playlist/editor-picks"
+          }
+        </script>
+      </head>
+      <body>
+        <section>
+          <h2><a href="/playlist/weekend-mix">Weekend Mix</a> <a href="/playlist/weekend-mix">View All</a></h2>
+        </section>
+        <select name="playlist" aria-label="Filter playlist">
+          <option value="">All</option>
+          <option value="/watch?playlist=retro-classics">Retro Classics</option>
+        </select>
+        <a href="/videos?cat=tamil-hd">Tamil HD</a>
+      </body>
+    </html>
+  `;
+
+  const cats = extractSiteCategories(html, 'https://ott.example.org/');
+  const names = cats.map((c) => c.name);
+  assert.ok(names.includes('Editor Picks Playlist'));
+  assert.ok(names.includes('Weekend Mix'));
+  assert.ok(names.includes('Retro Classics'));
+  assert.ok(names.includes('Tamil HD'));
+});

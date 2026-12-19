@@ -92,6 +92,52 @@ export function filterVideoOnlyItems(items: MediaItem[]): MediaItem[] {
   return items.filter((item) => item && item.mediaType === 'video');
 }
 
+const GENERIC_SECTION_NAMES = new Set([
+  'latest',
+  'latest videos',
+  'featured',
+  'featured videos',
+  'recent',
+  'recent videos',
+  'new',
+  'home',
+  'all',
+  'all videos',
+  'videos',
+  'trending',
+  'popular',
+]);
+
+function isGenericSectionLabel(label?: string): boolean {
+  if (!label) return true;
+  return GENERIC_SECTION_NAMES.has(label.trim().toLowerCase());
+}
+
+function mergeCategoryLabels(a?: string[], b?: string[], singleA?: string, singleB?: string): string[] | undefined {
+  const seen = new Map<string, string>();
+  const add = (val?: string) => {
+    const clean = val?.trim();
+    if (!clean) return;
+    const key = toCategorySlug(clean);
+    if (key && !seen.has(key)) seen.set(key, clean);
+  };
+  for (const val of a || []) add(val);
+  add(singleA);
+  for (const val of b || []) add(val);
+  add(singleB);
+  const list = Array.from(seen.values());
+  if (list.length === 0) return undefined;
+  const specific = list.filter((label) => !isGenericSectionLabel(label));
+  return specific.length > 0 ? specific : list;
+}
+
+function pickPreferredSiteCategory(prev?: string, incoming?: string): string | undefined {
+  if (!prev) return incoming;
+  if (!incoming) return prev;
+  if (isGenericSectionLabel(prev) && !isGenericSectionLabel(incoming)) return incoming;
+  return prev;
+}
+
 /**
  * Merges incoming video items into existing library, deduping by streamUrl (ignoring #hash).
  */
@@ -110,6 +156,18 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
     if (!prev) {
       byKey.set(key, item);
     } else {
+      const mergedCategories = mergeCategoryLabels(
+        prev.siteCategories,
+        item.siteCategories,
+        prev.siteCategory,
+        item.siteCategory
+      );
+      const preferredCategory = pickPreferredSiteCategory(prev.siteCategory, item.siteCategory);
+      const preferredCategoryUrl =
+        preferredCategory === item.siteCategory
+          ? (item.siteCategoryUrl || prev.siteCategoryUrl)
+          : (prev.siteCategoryUrl || item.siteCategoryUrl);
+
       // Keep richer metadata (thumbnail / previewVideoUrl / siteCategory / resolved direct mp4 over catalog card)
       const incomingUpgradesSource = prev.sourceKind === 'catalog' && item.sourceKind !== 'catalog';
       if (incomingUpgradesSource) {
@@ -120,16 +178,20 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
           backdrop: item.backdrop || prev.backdrop || item.thumbnail || prev.thumbnail,
           previewVideoUrl: item.previewVideoUrl || prev.previewVideoUrl,
           description: item.description || prev.description,
-          siteCategory: item.siteCategory || prev.siteCategory,
-          siteCategoryUrl: item.siteCategoryUrl || prev.siteCategoryUrl,
+          siteCategory: preferredCategory,
+          siteCategoryUrl: preferredCategoryUrl,
+          siteCategories: mergedCategories,
           sourceId: item.sourceId || prev.sourceId,
           sourceName: item.sourceName || prev.sourceName,
         });
       } else {
+        const prevCatCount = prev.siteCategories?.length ?? (prev.siteCategory ? 1 : 0);
+        const nextCatCount = mergedCategories?.length ?? 0;
         const needsEnrich =
           (!prev.thumbnail && Boolean(item.thumbnail)) ||
           (!prev.previewVideoUrl && Boolean(item.previewVideoUrl)) ||
-          (!prev.siteCategory && Boolean(item.siteCategory)) ||
+          preferredCategory !== prev.siteCategory ||
+          nextCatCount > prevCatCount ||
           (!prev.description && Boolean(item.description));
         if (needsEnrich) {
           byKey.set(key, {
@@ -138,8 +200,9 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
             backdrop: prev.backdrop || item.backdrop || prev.thumbnail || item.thumbnail,
             previewVideoUrl: prev.previewVideoUrl || item.previewVideoUrl,
             description: prev.description || item.description,
-            siteCategory: prev.siteCategory || item.siteCategory,
-            siteCategoryUrl: prev.siteCategoryUrl || item.siteCategoryUrl,
+            siteCategory: preferredCategory,
+            siteCategoryUrl: preferredCategoryUrl,
+            siteCategories: mergedCategories,
             sourceId: prev.sourceId || item.sourceId,
             sourceName: prev.sourceName || item.sourceName,
           });
@@ -191,19 +254,23 @@ function normalizeUrlKey(raw: string): string {
 }
 
 /**
- * Selects every discovered category URL that hasn't been crawled yet so all categories
- * can be loaded automatically into OTT rows.
+ * Selects discovered category & playlist URLs that haven't been crawled yet so all categories
+ * load automatically into OTT rows, prioritizing explicit playlist/category URLs over generic nav links.
  */
 export function planCategoryUrlsToAutoLoad(
   categories: SiteCategory[],
   alreadyVisitedUrls: string[],
-  maxCategories = 10
+  maxCategories = 18
 ): SiteCategory[] {
   const visited = new Set(alreadyVisitedUrls.map(normalizeUrlKey));
   const queued = new Set<string>();
+  const ordered = [...categories].sort((a, b) => {
+    const rank = (s: SiteCategory['source']) => (s === 'url' ? 0 : s === 'nav' ? 1 : 2);
+    return rank(a.source) - rank(b.source);
+  });
   const planned: SiteCategory[] = [];
 
-  for (const cat of categories) {
+  for (const cat of ordered) {
     if (planned.length >= maxCategories) break;
     if (!cat.url || cat.source === 'section') continue;
     if (!/^https?:\/\//i.test(cat.url)) continue;
@@ -217,7 +284,7 @@ export function planCategoryUrlsToAutoLoad(
 }
 
 /**
- * Groups video-only items by discovered website category for Prime/Hotstar OTT rows.
+ * Groups video-only items by discovered website category/playlist for Prime/Hotstar OTT rows.
  * Filters by active sourceId if specified; items without a siteCategory fall back to item.category.
  */
 export function buildCategoryShelves(
@@ -233,6 +300,7 @@ export function buildCategoryShelves(
     return (
       item.title.toLowerCase().includes(q) ||
       (item.siteCategory || '').toLowerCase().includes(q) ||
+      (item.siteCategories || []).some((c) => c.toLowerCase().includes(q)) ||
       (item.category || '').toLowerCase().includes(q) ||
       (item.sourceName || '').toLowerCase().includes(q) ||
       (item.description || '').toLowerCase().includes(q)
@@ -240,6 +308,7 @@ export function buildCategoryShelves(
   });
 
   const shelves = new Map<string, CategoryShelf>();
+  const shelfSeenIds = new Map<string, Set<string>>();
   const makeShelfKey = (sourceId: string | undefined, slug: string) =>
     `${(sourceId || 'default').toLowerCase()}::${slug}`;
 
@@ -260,28 +329,45 @@ export function buildCategoryShelves(
         sourceName: cat.sourceName,
         items: [],
       });
+      shelfSeenIds.set(key, new Set());
     }
   }
 
   for (const item of filteredVideos) {
-    const label = item.siteCategory?.trim() || item.category || 'Featured Videos';
-    const slug = toCategorySlug(label);
-    if (!slug) continue;
-    const key = makeShelfKey(item.sourceId, slug);
-    const existing = shelves.get(key);
-    if (existing) {
-      existing.items.push(item);
-    } else {
-      shelves.set(key, {
-        key,
-        slug,
-        name: label,
-        url: item.siteCategoryUrl || '',
-        source: item.siteCategory ? 'section' : 'nav',
-        sourceId: item.sourceId,
-        sourceName: item.sourceName,
-        items: [item],
-      });
+    const rawLabels =
+      item.siteCategories && item.siteCategories.length > 0
+        ? item.siteCategories
+        : [item.siteCategory?.trim() || item.category || 'Featured Videos'];
+
+    // Drop generic "Latest Videos" if the item also belongs to at least one specific playlist/category
+    const nonGeneric = rawLabels.filter((lbl) => !isGenericSectionLabel(lbl));
+    const labels = nonGeneric.length > 0 ? nonGeneric : rawLabels;
+
+    for (const label of labels) {
+      const slug = toCategorySlug(label);
+      if (!slug) continue;
+      const key = makeShelfKey(item.sourceId, slug);
+      let existing = shelves.get(key);
+      if (!existing) {
+        existing = {
+          key,
+          slug,
+          name: label,
+          url: item.siteCategoryUrl || '',
+          source: item.siteCategory ? 'section' : 'nav',
+          sourceId: item.sourceId,
+          sourceName: item.sourceName,
+          items: [],
+        };
+        shelves.set(key, existing);
+        shelfSeenIds.set(key, new Set());
+      }
+      const seen = shelfSeenIds.get(key)!;
+      const itemDedupeKey = item.streamUrl.split('#')[0] || item.id;
+      if (!seen.has(itemDedupeKey)) {
+        seen.add(itemDedupeKey);
+        existing.items.push(item);
+      }
     }
   }
 

@@ -47,14 +47,138 @@ const PREVIEW_VIDEO_ATTRS = [
   'data-preview',
   'data-preview-url',
   'data-preview-mp4',
+  'data-preview-webm',
   'data-video-preview',
   'data-hover-video',
   'data-trailer',
+  'data-teaser',
   'data-clip',
   'data-src-mp4',
+  'data-src-webm',
+  'data-video-src',
+  'data-video',
+  'data-mp4',
   'data-mediabook',
   'data-webm',
 ];
+const LAZY_IMG_ATTRS = [
+  'data-src',
+  'data-lazy-src',
+  'data-lazy',
+  'data-original',
+  'data-thumb',
+  'data-thumbnail',
+  'data-poster',
+  'data-image',
+  'data-echo',
+  'data-ll-src',
+  'data-srcset',
+  'srcset',
+  'src',
+  'data-bg',
+  'data-background',
+  'data-background-image',
+];
+const PLACEHOLDER_IMG_RE = /^(?:data:|blob:)|(?:blank\.gif|spacer\.gif|transparent\.png|pixel\.(?:gif|png)|placeholder|no[-_]?image|default[-_]?thumb|loading\.(?:gif|svg)|1x1\.(?:gif|png))/i;
+
+function isPlaceholderImageCandidate(raw?: string): boolean {
+  if (!raw) return true;
+  const trimmed = decodeHtmlEntities(raw).trim();
+  if (!trimmed) return true;
+  return PLACEHOLDER_IMG_RE.test(trimmed);
+}
+
+function firstSrcFromSrcset(raw: string): string {
+  const parts = raw.split(',');
+  for (const part of parts) {
+    const candidate = part.trim().split(/\s+/)[0]?.trim();
+    if (candidate && !isPlaceholderImageCandidate(candidate)) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+function extractBackgroundImageUrl(attrsOrStyle: string): string {
+  const m = /background(?:-image)?\s*:\s*url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(attrsOrStyle);
+  const candidate = m?.[1]?.trim() || '';
+  return candidate && !isPlaceholderImageCandidate(candidate) ? candidate : '';
+}
+
+function extractBestImageCandidateFromAttrs(attrs: string): string {
+  if (!attrs) return '';
+  for (const attr of LAZY_IMG_ATTRS) {
+    const val = extractAttr(attrs, attr);
+    if (!val) continue;
+    const candidate = attr.includes('srcset') ? firstSrcFromSrcset(val) : decodeHtmlEntities(val).trim();
+    if (candidate && !isPlaceholderImageCandidate(candidate)) {
+      return candidate;
+    }
+  }
+  const styleVal = extractAttr(attrs, 'style');
+  if (styleVal) {
+    const bg = extractBackgroundImageUrl(styleVal);
+    if (bg) return bg;
+  }
+  return '';
+}
+
+function extractBestImageFromSnippet(snippet: string, baseUrl: string): { rawImg: string; imgAttrs: string; safeThumb: string } {
+  if (!snippet) return { rawImg: '', imgAttrs: '', safeThumb: '' };
+
+  const imgRe = /<img\b([^>]*)\/?>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = imgRe.exec(snippet)) !== null) {
+    const attrs = m[1] || '';
+    const candidate = extractBestImageCandidateFromAttrs(attrs);
+    if (!candidate) continue;
+    const clsAndSrc = `${extractAttr(attrs, 'class') || ''} ${candidate}`;
+    if (SKIP_LOGO_RE.test(clsAndSrc)) continue;
+    const resolved = resolveSafeHttpUrl(candidate, baseUrl);
+    if (resolved) {
+      return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
+    }
+  }
+
+  // Fallback: <picture><source srcset="..."> or <div/span data-bg="..." style="background-image:url(...)">
+  const pictureSourceRe = /<source\b([^>]+)\/?>/gi;
+  let ps: RegExpExecArray | null;
+  while ((ps = pictureSourceRe.exec(snippet)) !== null) {
+    const attrs = ps[1] || '';
+    const srcset = extractAttr(attrs, 'data-srcset') || extractAttr(attrs, 'srcset') || '';
+    const candidate = firstSrcFromSrcset(srcset);
+    if (candidate) {
+      const resolved = resolveSafeHttpUrl(candidate, baseUrl);
+      if (resolved) return { rawImg: candidate, imgAttrs: attrs, safeThumb: resolved };
+    }
+  }
+
+  const bgHolderRe = /<[^>]+(?:data-bg|data-background(?:-image)?|background-image|data-poster|data-thumb)[^>]*>/gi;
+  let bh: RegExpExecArray | null;
+  while ((bh = bgHolderRe.exec(snippet)) !== null) {
+    const tag = bh[0];
+    if (SKIP_LOGO_RE.test(tag)) continue;
+    const candidate = extractBestImageCandidateFromAttrs(tag);
+    if (candidate) {
+      const resolved = resolveSafeHttpUrl(candidate, baseUrl);
+      if (resolved) return { rawImg: candidate, imgAttrs: tag, safeThumb: resolved };
+    }
+  }
+
+  // Poster from inline <video poster="...">
+  const vidPosterRe = /<video\b([^>]+)>/gi;
+  let vp: RegExpExecArray | null;
+  while ((vp = vidPosterRe.exec(snippet)) !== null) {
+    const poster = extractAttr(vp[1], 'poster') || extractAttr(vp[1], 'data-poster');
+    if (poster && !isPlaceholderImageCandidate(poster)) {
+      const resolved = resolveSafeHttpUrl(poster, baseUrl);
+      if (resolved) return { rawImg: poster, imgAttrs: vp[1], safeThumb: resolved };
+    }
+  }
+
+  return { rawImg: '', imgAttrs: '', safeThumb: '' };
+}
+
 const PREVIEW_VIDEO_JSON_KEYS = [
   'previewUrl',
   'preview_url',
@@ -100,11 +224,18 @@ function pickBestPreviewVideoUrl(candidates: Array<string | undefined>, baseUrl:
   return fallback;
 }
 
-function extractCardPreviewVideoUrl(anchorAttrs: string, imgAttrs: string, innerHtml: string, baseUrl: string): string | undefined {
+function extractCardPreviewVideoUrl(
+  anchorAttrs: string,
+  imgAttrs: string,
+  innerHtml: string,
+  baseUrl: string,
+  cardAttrs = ''
+): string | undefined {
   const candidates: Array<string | undefined> = [];
   for (const attr of PREVIEW_VIDEO_ATTRS) {
     candidates.push(extractAttr(anchorAttrs, attr));
     if (imgAttrs) candidates.push(extractAttr(imgAttrs, attr));
+    if (cardAttrs) candidates.push(extractAttr(cardAttrs, attr));
   }
 
   const videoTagRe = /<video\b([^>]*)>([\s\S]*?)<\/video>|<video\b([^>]*)\/?>/gi;
@@ -383,13 +514,16 @@ export function hasDownloadSymbolOrHint(rawHtmlSnippet = '', text = '', href = '
   return false;
 }
 
-const SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|next|prev|previous|more|load\s*more|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
+const SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|playlists?|channels?|next|prev|previous|more|load\s*more|view\s*all|see\s*all|show\s*all|watch\s*all|explore\s*all|all\s*categories|all\s*videos|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
 const SKIP_LOGO_RE = /\b(?:logo|brand|favicon|avatar|icon|sprite|banner-ad|ads?|spacer|pixel|placeholder)\b/i;
 
-const CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|genre|genres|tag|tags|section|sections|browse|collection|collections|series|show|shows|movie|movies|language|languages|type|topic|topics|channel|channels|playlist|playlists|catalog|list)\/([^/?#]+)/i;
-const CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|category|categories|genre|genres|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
-const SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized)$/i;
+const CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|cat|genre|genres|tag|tags|section|sections|browse|collection|collections|language|languages|topic|topics|channel|channels|playlist|playlists|pl|catalog|list|album|albums|video-category|movies-genre|c|g)\/([^/?#]+)/i;
+const CATEGORY_QUERY_KEYS = ['cat', 'category', 'genre', 'playlist', 'list', 'tag', 'channel', 'collection', 'album', 'series', 'type'];
+const CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|cats|cat-list|category|categories|genre|genres|genre-list|playlist|playlists|channel|channels|collections|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
+const SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized|view\s+all|see\s+all|show\s+all)$/i;
 const CATEGORY_PAGINATION_RE = /\b(?:newer|older|previous|prev|next)\s+(?:entries|posts|page|pages|videos|items)\b/i;
+const CARD_CONTAINER_OPEN_RE = /<(article|li|div)\b([^>]*)>/gi;
+const CARD_CONTAINER_CLASS_RE = /\b(?:card|item|video|movie|film|clip|post|thumb|thumbnail|tile|box|media|entry|episode|grid-item|playlist-item|reel)\b/i;
 
 function slugifyCategory(name: string): string {
   return name
@@ -417,7 +551,8 @@ export function normalizeCategoryName(raw: string): string {
   if (/:\s*$/.test(cleanedRaw)) return '';
 
   let name = cleanedRaw
-    .replace(/^(?:permanent\s+link\s+to|permalink\s+to|view\s+all\s+(?:posts|videos|items)\s+in|browse|explore|category:|genre:)\s+/i, '')
+    .replace(/^(?:permanent\s+link\s+to|permalink\s+to|view\s+all\s+(?:posts|videos|items)\s+in|browse|explore|category:|genre:|playlist:)\s+/i, '')
+    .replace(/\s+(?:view\s*all|see\s*all|show\s*all|watch\s*all|more\s*»?|»|→)$/i, '')
     .replace(/\s*[\(\[]\s*\d[\d,\s]*[\)\]]\s*$/g, '')
     .replace(/^[«‹<←•|]+\s*/g, '')
     .replace(/\s*[»›>→•|]+$/g, '')
@@ -434,28 +569,49 @@ export function normalizeCategoryName(raw: string): string {
 }
 
 /**
- * Infers a clean category display name from a website taxonomy/category URL path.
+ * Infers a clean category or playlist display name from a website taxonomy URL path or query parameter.
  */
 export function inferCategoryFromUrl(url: string): string | undefined {
   if (!url) return undefined;
   try {
-    const pathname = new URL(url).pathname;
-    const match = CATEGORY_URL_SEGMENT_RE.exec(pathname);
-    if (!match || !match[1]) return undefined;
-    const decoded = safeDecode(match[1]);
-    if (!decoded || /^\d+$/.test(decoded) || decoded.length < 2) return undefined;
-    const pretty = normalizeCategoryName(toTitleCase(decoded));
-    return pretty || undefined;
+    const parsed = new URL(url);
+    const match = CATEGORY_URL_SEGMENT_RE.exec(parsed.pathname);
+    if (match && match[1]) {
+      const decoded = safeDecode(match[1]);
+      if (decoded && !/^\d+$/.test(decoded) && decoded.length >= 2) {
+        const pretty = normalizeCategoryName(toTitleCase(decoded));
+        if (pretty) return pretty;
+      }
+    }
+    for (const qKey of CATEGORY_QUERY_KEYS) {
+      const rawVal = parsed.searchParams.get(qKey);
+      if (!rawVal) continue;
+      const decoded = safeDecode(rawVal).trim();
+      if (!decoded || /^\d+$/.test(decoded) || decoded.length < 2 || decoded.length > 48) continue;
+      const pretty = normalizeCategoryName(toTitleCase(decoded));
+      if (pretty) return pretty;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
 }
 
+function isCategoryOrPlaylistUrl(parsed: URL): boolean {
+  if (CATEGORY_URL_SEGMENT_RE.test(parsed.pathname)) return true;
+  for (const qKey of CATEGORY_QUERY_KEYS) {
+    const val = parsed.searchParams.get(qKey);
+    if (val && val.trim().length >= 2 && !/^\d+$/.test(val.trim())) return true;
+  }
+  return false;
+}
+
 /**
- * Discovers ALL website-defined categories from:
- * 1) Taxonomy/category URLs (/category/*, /genre/*, /browse/*, /movies/*, etc.)
- * 2) Navigation bars, sidebars, and category menus
- * 3) Homepage OTT-style section headings (<section>, rows, shelves)
+ * Discovers ALL website-defined categories & playlists from:
+ * 1) Taxonomy/playlist URLs (/category/*, /playlist/*, /genre/*, ?cat=*, ?playlist=*, etc.)
+ * 2) Navigation bars, sidebars, dropdown <select> filters, and playlist/category menus
+ * 3) Homepage OTT-style section headings (<h2-h4>) linked to playlists/categories
+ * 4) JSON-LD ItemList / MusicPlaylist / VideoGallery / BreadcrumbList structured data
  */
 export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCategories = 40): SiteCategory[] {
   const categories: SiteCategory[] = [];
@@ -504,7 +660,52 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
     });
   };
 
-  // Pass 1: Explicit taxonomy/category URLs anywhere on the page
+  // Pass 0: JSON-LD ItemList / MusicPlaylist / VideoGallery / CollectionPage / BreadcrumbList
+  const jsonLdRe = /<script\b[^>]*type=["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi;
+  let jMatch: RegExpExecArray | null;
+  let jsonCount = 0;
+  while ((jMatch = jsonLdRe.exec(rawHtml)) !== null && jsonCount < 10 && categories.length < maxCategories) {
+    jsonCount++;
+    try {
+      const parsed = JSON.parse((jMatch[1] || '').trim());
+      const visitList = (node: unknown, depth = 0) => {
+        if (!node || depth > 5 || categories.length >= maxCategories) return;
+        if (Array.isArray(node)) {
+          for (const el of node.slice(0, 30)) visitList(el, depth + 1);
+          return;
+        }
+        if (typeof node !== 'object') return;
+        const obj = node as Record<string, unknown>;
+        const rawType = Array.isArray(obj['@type']) ? obj['@type'].join(' ') : String(obj['@type'] || '');
+        if (/\b(?:ItemList|MusicPlaylist|VideoGallery|CollectionPage|Series)\b/i.test(rawType)) {
+          const listName = typeof obj.name === 'string' ? obj.name : '';
+          const listUrl = typeof obj.url === 'string' ? obj.url : '';
+          if (listName && listUrl) {
+            addCategory(listName, listUrl, 'url');
+          }
+        }
+        if (/\bListItem\b/i.test(rawType)) {
+          const itemObj = obj.item && typeof obj.item === 'object' ? (obj.item as Record<string, unknown>) : undefined;
+          const itemName = (typeof obj.name === 'string' ? obj.name : '') || (typeof itemObj?.name === 'string' ? itemObj.name : '');
+          const itemUrl = (typeof obj.url === 'string' ? obj.url : '') || (typeof itemObj?.['@id'] === 'string' ? itemObj['@id'] : '');
+          if (itemName && itemUrl) {
+            try {
+              const p = new URL(resolveSafeHttpUrl(itemUrl, effectiveBase));
+              if (isCategoryOrPlaylistUrl(p)) addCategory(itemName, p.toString(), 'url');
+            } catch {}
+          }
+        }
+        if (obj['@graph']) visitList(obj['@graph'], depth + 1);
+        if (obj.itemListElement) visitList(obj.itemListElement, depth + 1);
+        if (obj.mainEntity) visitList(obj.mainEntity, depth + 1);
+      };
+      visitList(parsed);
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+  }
+
+  // Pass 1: Explicit taxonomy/playlist URLs anywhere on the page (path OR query params)
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let aMatch: RegExpExecArray | null;
   while ((aMatch = anchorRe.exec(sanitized)) !== null && categories.length < maxCategories) {
@@ -524,8 +725,10 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
       if (normalizeDomain(p.hostname) !== baseDomain) continue;
       if (isDirectMediaUrl(fetchUrl) || NON_HTML_EXT_RE.test(p.pathname) || SKIP_PATH_RE.test(p.pathname + p.search)) continue;
       if (PAGINATION_URL_RE.test(`${p.pathname}${p.search}`.toLowerCase())) continue;
-      if (CATEGORY_URL_SEGMENT_RE.test(p.pathname)) {
-        const label = cleanText(inner, 80) || inferCategoryFromUrl(fetchUrl) || '';
+      if (isCategoryOrPlaylistUrl(p)) {
+        const rawText = cleanText(inner, 80);
+        const inferred = inferCategoryFromUrl(fetchUrl) || '';
+        const label = normalizeCategoryName(rawText) ? rawText : inferred;
         addCategory(label, fetchUrl, 'url');
       }
     } catch {
@@ -533,7 +736,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
     }
   }
 
-  // Pass 2: Links inside <nav>, <aside>, or menu/category/genre containers
+  // Pass 2: Links inside <nav>, <aside>, or menu/category/genre/playlist containers
   const navContainerRe = /<(nav|aside|ul|div)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
   let nMatch: RegExpExecArray | null;
   while ((nMatch = navContainerRe.exec(sanitized)) !== null && categories.length < maxCategories) {
@@ -568,7 +771,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
         if (isDirectMediaUrl(fetchUrl) || NON_HTML_EXT_RE.test(p.pathname) || SKIP_PATH_RE.test(p.pathname + p.search)) continue;
         // Skip date-based blog permalink paths like /2008/05/some-post/
         if (/^\/\d{4}\/\d{2}\//.test(p.pathname)) continue;
-        // Prefer concise category-like labels (1 to 3 words)
+        // Prefer concise category-like labels (1 to 4 words)
         const label = cleanText(aInner, 50);
         if (!label || label.split(/\s+/).length > 4) continue;
         addCategory(label, fetchUrl, 'nav');
@@ -578,7 +781,56 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
     }
   }
 
-  // Pass 3: Current page URL itself if it is a category page (e.g. user pasted /category/tamil/)
+  // Pass 2b: Category/playlist <select><option value="/category/..."> dropdowns
+  const selectRe = /<select\b([^>]*)>([\s\S]*?)<\/select>/gi;
+  let selMatch: RegExpExecArray | null;
+  while ((selMatch = selectRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+    const selAttrs = `${extractAttr(selMatch[1], 'name') || ''} ${extractAttr(selMatch[1], 'id') || ''} ${extractAttr(selMatch[1], 'class') || ''} ${extractAttr(selMatch[1], 'aria-label') || ''}`;
+    const isCatSelect = /\b(?:cat|category|categories|genre|playlist|channel|filter|archive|sort)\b/i.test(selAttrs);
+    const optionRe = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
+    let optMatch: RegExpExecArray | null;
+    while ((optMatch = optionRe.exec(selMatch[2])) !== null && categories.length < maxCategories) {
+      const val = extractAttr(optMatch[1], 'value');
+      if (!val || val.startsWith('#') || val === '-1' || val === '0') continue;
+      const resolved = resolveSafeHttpUrl(val, effectiveBase);
+      if (!resolved) continue;
+      try {
+        const p = new URL(resolved);
+        if (normalizeDomain(p.hostname) !== baseDomain) continue;
+        if (isCatSelect || isCategoryOrPlaylistUrl(p)) {
+          const label = cleanText(optMatch[2], 50) || inferCategoryFromUrl(resolved) || '';
+          addCategory(label, resolved, isCategoryOrPlaylistUrl(p) ? 'url' : 'nav');
+        }
+      } catch {}
+    }
+  }
+
+  // Pass 2c: Section headings (<h2>-<h4>) containing playlist/category links or adjacent "View all" links
+  const headingWithLinkRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>(?:\s*<a\b([^>]+)>([\s\S]*?)<\/a>)?/gi;
+  let hMatch: RegExpExecArray | null;
+  while ((hMatch = headingWithLinkRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+    const hInner = hMatch[2] || '';
+    const inlineAnchor = /<a\b([^>]+)>([\s\S]*?)<\/a>/i.exec(hInner);
+    const rawHref = inlineAnchor ? extractAttr(inlineAnchor[1], 'href') : (hMatch[3] ? extractAttr(hMatch[3], 'href') : undefined);
+    if (!rawHref || rawHref.startsWith('#')) continue;
+    const resolved = resolveSafeHttpUrl(rawHref, effectiveBase);
+    if (!resolved) continue;
+    try {
+      const p = new URL(resolved);
+      if (normalizeDomain(p.hostname) !== baseDomain) continue;
+      if (isDirectMediaUrl(resolved) || NON_HTML_EXT_RE.test(p.pathname) || SKIP_PATH_RE.test(p.pathname + p.search)) continue;
+      if (isCategoryOrPlaylistUrl(p) || (hMatch[4] && /\b(?:view\s*all|see\s*all|more|all)\b/i.test(cleanText(hMatch[4], 40)))) {
+        const headingText = hInner.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, (m) => {
+          const linkText = cleanText(m, 60);
+          return /\b(?:view\s*all|see\s*all|show\s*all|more)\b/i.test(linkText) ? '' : ` ${linkText} `;
+        });
+        const label = normalizeCategoryName(headingText) || inferCategoryFromUrl(resolved) || '';
+        if (label) addCategory(label, resolved, 'url');
+      }
+    } catch {}
+  }
+
+  // Pass 3: Current page URL itself if it is a category/playlist page (e.g. user pasted /category/tamil/)
   const selfCat = inferCategoryFromUrl(baseUrl);
   if (selfCat) {
     addCategory(selfCat, baseUrl, 'url');
@@ -587,10 +839,72 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   return categories;
 }
 
+function isInsideIgnoredChrome(pos: number, ignoredRanges: Array<[number, number]>): boolean {
+  for (const [start, end] of ignoredRanges) {
+    if (pos >= start && pos <= end) return true;
+  }
+  return false;
+}
+
+function extractNearestCardContext(
+  sanitizedHtml: string,
+  anchorIndex: number,
+  anchorLen: number
+): { snippet: string; containerAttrs: string } {
+  const windowStart = Math.max(0, anchorIndex - 1200);
+  const before = sanitizedHtml.slice(windowStart, anchorIndex);
+
+  let bestOpenPos = -1;
+  let bestTag = '';
+  let bestAttrs = '';
+
+  CARD_CONTAINER_OPEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CARD_CONTAINER_OPEN_RE.exec(before)) !== null) {
+    const tag = m[1].toLowerCase();
+    const attrs = m[2] || '';
+    if (tag === 'div' && !CARD_CONTAINER_CLASS_RE.test(attrs)) continue;
+    bestOpenPos = windowStart + m.index;
+    bestTag = tag;
+    bestAttrs = attrs;
+  }
+
+  if (bestOpenPos === -1 || !bestTag) {
+    return { snippet: '', containerAttrs: '' };
+  }
+
+  const afterLimit = Math.min(sanitizedHtml.length, anchorIndex + anchorLen + 1400);
+  const closeRe = new RegExp(`<\\/${bestTag}\\b`, 'i');
+  const openTagRe = new RegExp(`<${bestTag}\\b`, 'i');
+  const tail = sanitizedHtml.slice(anchorIndex + anchorLen, afterLimit);
+  const closeMatch = closeRe.exec(tail);
+  const endPos = closeMatch ? anchorIndex + anchorLen + closeMatch.index : afterLimit;
+
+  // Ensure the slice isn't spanning a multi-card grid wrapper by capping at nested same-tag opening cards
+  const candidateSlice = sanitizedHtml.slice(bestOpenPos, endPos);
+  if (candidateSlice.length > 2800) return { snippet: '', containerAttrs: '' };
+
+  // Avoid bleeding across multiple distinct video detail URLs
+  const hrefSet = new Set<string>();
+  const hrefScan = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let hm: RegExpExecArray | null;
+  while ((hm = hrefScan.exec(candidateSlice)) !== null) {
+    const h = (hm[1] || hm[2] || '').trim().split('#')[0];
+    if (h && !h.startsWith('#') && !CATEGORY_URL_SEGMENT_RE.test(h)) {
+      hrefSet.add(h);
+      if (hrefSet.size > 2) {
+        return { snippet: '', containerAttrs: '' };
+      }
+    }
+  }
+  void openTagRe;
+
+  return { snippet: candidateSlice, containerAttrs: bestAttrs };
+}
+
 /**
- * Safely extracts all visible content titles + preview thumbnails from a streaming/catalog webpage
- * (e.g. homepages, category grids, movie/video listings) so users can browse every title and click
- * any preview card to resolve and play its .mp4 or embedded stream.
+ * Safely extracts all visible content titles + preview thumbnails + hover clips from a streaming/catalog webpage
+ * (handling lazy-loaded images, sibling thumbnail/title anchors, and exact section/playlist categories).
  */
 export function extractCatalogContentItems(rawHtml: string, baseUrl: string, maxItems = 60): ExtractedMediaRaw[] {
   const results: ExtractedMediaRaw[] = [];
@@ -608,27 +922,60 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     return results;
   }
 
-  const seenDetailUrls = new Set<string>();
+  // Ignore links inside <nav> and <footer> so menu/footer items never pollute video shelves
+  const ignoredRanges: Array<[number, number]> = [];
+  const chromeRe = /<(nav|footer)\b[^>]*>[\s\S]*?<\/\1>/gi;
+  let crMatch: RegExpExecArray | null;
+  while ((crMatch = chromeRe.exec(sanitized)) !== null) {
+    ignoredRanges.push([crMatch.index, crMatch.index + crMatch[0].length]);
+  }
+
+  const byNormUrl = new Map<string, ExtractedMediaRaw>();
   const seenTitles = new Set<string>();
+  const orphanMediaByNormUrl = new Map<string, { thumbnail?: string; previewVideoUrl?: string; duration?: number }>();
   const pageCategory = inferCategoryFromUrl(baseUrl);
 
-  // Build ordered list of section headings (<h2>-<h4>) with their character index so items inherit their shelf category
-  const sectionHeadings: Array<{ index: number; name: string }> = [];
+  // Build ordered list of section headings (<h2>-<h4>), including headings wrapping links or "View All" links
+  const sectionHeadings: Array<{ index: number; name: string; url?: string }> = [];
   const headingScanRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
   let hsMatch: RegExpExecArray | null;
   while ((hsMatch = headingScanRe.exec(sanitized)) !== null) {
-    // Skip headings that are themselves just links to individual movie/post items
+    if (isInsideIgnoredChrome(hsMatch.index, ignoredRanges)) continue;
     const hInner = hsMatch[2] || '';
-    if (/<a\b/i.test(hInner)) continue;
-    const hName = normalizeCategoryName(hInner);
-    if (hName && hName.split(/\s+/).length <= 5) {
-      sectionHeadings.push({ index: hsMatch.index, name: hName });
+    const linkMatches = hInner.match(/<a\b/gi);
+    const hasHeadingImg = /<img\b/i.test(hInner);
+    // Strip "View All" / "See All" inline anchor text while keeping real heading text
+    const strippedForName = hInner.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_full, _aAttrs, linkInner) => {
+      const linkText = cleanText(linkInner, 60);
+      if (/^(?:view\s*all|see\s*all|show\s*all|watch\s*all|more|»|→)$/i.test(linkText)) return '';
+      return ` ${linkText} `;
+    });
+    const hName = normalizeCategoryName(strippedForName);
+    if (!hName || hName.split(/\s+/).length > 5 || hasHeadingImg) continue;
+
+    // If heading wraps a single non-category detail link (e.g. <h3><a href="/watch/movie">Movie Title</a></h3>), skip it as a section header
+    if (linkMatches && linkMatches.length === 1) {
+      const inlineHref = extractAttr(hInner, 'href') || '';
+      const resolvedInline = inlineHref ? resolveSafeHttpUrl(inlineHref, effectiveBase) : '';
+      let isCategoryHref = false;
+      if (resolvedInline) {
+        try {
+          isCategoryHref = isCategoryOrPlaylistUrl(new URL(resolvedInline));
+        } catch {}
+      }
+      const hasViewAll = /\b(?:view\s*all|see\s*all|show\s*all|more)\b/i.test(hInner);
+      if (!isCategoryHref && !hasViewAll) continue;
     }
+
+    const firstHref = extractAttr(hInner, 'href');
+    const safeHeadingUrl = firstHref ? resolveSafeHttpUrl(firstHref, effectiveBase) : '';
+    sectionHeadings.push({ index: hsMatch.index, name: hName, url: safeHeadingUrl || undefined });
   }
-  const getNearestSectionCategory = (pos: number): string | undefined => {
-    let found: string | undefined;
+
+  const getNearestSection = (pos: number): { name: string; url?: string } | undefined => {
+    let found: { name: string; url?: string } | undefined;
     for (const h of sectionHeadings) {
-      if (h.index < pos) found = h.name;
+      if (h.index < pos) found = h;
       else break;
     }
     return found;
@@ -637,7 +984,8 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let match: RegExpExecArray | null;
 
-  while ((match = anchorRe.exec(sanitized)) !== null && results.length < maxItems) {
+  while ((match = anchorRe.exec(sanitized)) !== null) {
+    if (isInsideIgnoredChrome(match.index, ignoredRanges)) continue;
     const attrs = match[1] || '';
     const inner = match[2] || '';
     const href = extractAttr(attrs, 'href');
@@ -664,75 +1012,113 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     if (PAGINATION_URL_RE.test(`${parsed.pathname}${parsed.search}`.toLowerCase())) continue;
 
     const normKey = normalizeCrawlUrl(fetchUrl);
-    if (!normKey || normKey === basePathNorm || seenDetailUrls.has(normKey)) continue;
+    if (!normKey || normKey === basePathNorm) continue;
 
-    // Look for preview thumbnail image inside the anchor
-    const imgMatch = /<img\b([^>]*)\/?>/i.exec(inner);
-    const imgAttrs = imgMatch?.[1] || '';
-    const rawImg =
-      extractAttr(imgAttrs, 'src') ||
-      extractAttr(imgAttrs, 'data-src') ||
-      extractAttr(imgAttrs, 'data-lazy-src') ||
-      extractAttr(imgAttrs, 'data-original') ||
-      extractAttr(imgAttrs, 'data-thumb');
-    const imgClassAndSrc = `${extractAttr(imgAttrs, 'class') || ''} ${rawImg || ''}`;
-    if (rawImg && SKIP_LOGO_RE.test(imgClassAndSrc)) continue;
+    const pathLower = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    if (isCategoryOrPlaylistUrl(parsed) && !MEDIA_PAGE_HINT_RE.test(pathLower.replace(CATEGORY_URL_SEGMENT_RE, ''))) {
+      continue;
+    }
 
-    const imgAlt = cleanText(extractAttr(imgAttrs, 'alt') || extractAttr(imgAttrs, 'title') || '', 140);
+    // Extract best lazy/standard thumbnail inside <a> first, then fall back to enclosing card container
+    let imgInfo = extractBestImageFromSnippet(inner, effectiveBase);
+    const hasLogoInside = /<img\b([^>]*)/i.test(inner) && SKIP_LOGO_RE.test(inner) && !imgInfo.safeThumb;
+    if (hasLogoInside) continue;
+
+    const cardCtx = extractNearestCardContext(sanitized, match.index, match[0].length);
+    if (!imgInfo.safeThumb && cardCtx.snippet) {
+      imgInfo = extractBestImageFromSnippet(cardCtx.snippet, effectiveBase);
+    }
+
+    const previewVideoUrl =
+      extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, inner, effectiveBase, cardCtx.containerAttrs) ||
+      (cardCtx.snippet
+        ? extractCardPreviewVideoUrl(attrs, imgInfo.imgAttrs, cardCtx.snippet, effectiveBase, cardCtx.containerAttrs)
+        : undefined);
+
+    const imgAlt = cleanText(extractAttr(imgInfo.imgAttrs, 'alt') || extractAttr(imgInfo.imgAttrs, 'title') || '', 140);
     const headingMatch = /<h[1-5]\b[^>]*>([\s\S]*?)<\/h[1-5]>/i.exec(inner);
     const headingText = headingMatch ? cleanText(headingMatch[1], 140) : '';
     const linkTitleAttr = cleanText(extractAttr(attrs, 'title') || extractAttr(attrs, 'aria-label') || '', 140);
     const rawInnerText = cleanText(inner, 140);
 
-    const pathLower = `${parsed.pathname}${parsed.search}`.toLowerCase();
-    if (/^\/(?:category|categories|genre|genres|tag|tags|author|archive|feed|comments)\//i.test(pathLower)) continue;
-
-    // Strip embedded duration badges (e.g. "12:34") out of title if present
-    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText);
+    const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerText;
+    const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
     const duration = clockMatch ? parseDurationValue(clockMatch[1]) : undefined;
     const cleanedInnerTitle = rawInnerText.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '').replace(/\s+/g, ' ').trim();
     const cleanedLinkTitle = linkTitleAttr.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, '').trim();
 
     const rawCandidateTitle = headingText || cleanedInnerTitle || imgAlt || cleanedLinkTitle;
     const title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, '').trim();
-    if (!title || title.length < 3) continue;
+
+    // If this anchor is just an image wrapper with no title, stash its thumbnail/preview for the sibling title anchor
+    if (!title || title.length < 3) {
+      if (imgInfo.safeThumb || previewVideoUrl || duration) {
+        const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
+        orphanMediaByNormUrl.set(normKey, {
+          thumbnail: prevOrphan.thumbnail || imgInfo.safeThumb || undefined,
+          previewVideoUrl: prevOrphan.previewVideoUrl || previewVideoUrl,
+          duration: prevOrphan.duration || duration,
+        });
+      }
+      continue;
+    }
+
     if (SKIP_CATALOG_TEXT_RE.test(title)) continue;
     if (PAGINATION_TEXT_RE.test(title)) continue;
 
-    // Require either a preview thumbnail image OR a heading/media-hinted path so nav links don't pollute the catalog
+    const orphan = orphanMediaByNormUrl.get(normKey);
+    const finalThumb = imgInfo.safeThumb || orphan?.thumbnail || '';
+    const finalPreview = previewVideoUrl || orphan?.previewVideoUrl;
+    const finalDuration = duration || orphan?.duration;
+
+    // If we already created a card for this exact detail URL (e.g. first anchor was thumbnail, second is heading title), enrich it!
+    const existingItem = byNormUrl.get(normKey);
+    if (existingItem) {
+      if (headingText && headingText.length >= 3 && (!existingItem.title || existingItem.title === imgAlt || headingText.length > existingItem.title.length)) {
+        existingItem.title = headingText;
+      }
+      if (!existingItem.thumbnail && finalThumb) existingItem.thumbnail = finalThumb;
+      if (!existingItem.previewVideoUrl && finalPreview) existingItem.previewVideoUrl = finalPreview;
+      if (!existingItem.duration && finalDuration) existingItem.duration = finalDuration;
+      continue;
+    }
+
+    if (results.length >= maxItems) continue;
+
+    // Require either a preview thumbnail, a preview video clip, or a heading/media-hinted path so nav links don't pollute the catalog
     const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
-    const hasRealThumb = Boolean(rawImg && resolveSafeHttpUrl(rawImg, effectiveBase));
-    if (!hasRealThumb && !headingMatch && !looksLikeMediaPage) continue;
+    if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage) continue;
 
     const titleKey = title.toLowerCase();
     if (seenTitles.has(titleKey)) continue;
-
-    seenDetailUrls.add(normKey);
     seenTitles.add(titleKey);
 
+    const nearestSec = getNearestSection(match.index);
     const siteCategory =
       pageCategory ||
       inferCategoryFromUrl(fetchUrl) ||
-      getNearestSectionCategory(match.index);
-    const safeThumb = rawImg ? resolveSafeHttpUrl(rawImg, effectiveBase) : '';
-    const previewVideoUrl = extractCardPreviewVideoUrl(attrs, imgAttrs, inner, effectiveBase);
-    results.push({
+      nearestSec?.name;
+    const siteCategoryUrl = pageCategory ? baseUrl : nearestSec?.url;
+
+    const item: ExtractedMediaRaw = {
       streamUrl: fetchUrl,
       detailPageUrl: fetchUrl,
       mediaType: 'video',
       format: 'page',
       title,
       description: `Click preview to find & play .mp4 or embedded stream from ${parsed.hostname}`,
-      thumbnail: safeThumb || undefined,
-      previewVideoUrl,
-      duration,
+      thumbnail: finalThumb || undefined,
+      previewVideoUrl: finalPreview,
+      duration: finalDuration,
       resolution: detectResolution(`${title} ${fetchUrl}`),
       hasDownloadHint: hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower),
       siteCategory,
-      siteCategoryUrl: pageCategory ? baseUrl : undefined,
+      siteCategoryUrl,
       sourceKind: 'catalog',
       playMode: 'direct',
-    });
+    };
+    byNormUrl.set(normKey, item);
+    results.push(item);
   }
 
   return results;
@@ -1562,6 +1948,9 @@ export function extractMediaFromHtml(
       detailPageUrl: raw.detailPageUrl,
       hasDownloadHint: raw.hasDownloadHint,
       siteCategory: raw.siteCategory || inferCategoryFromUrl(baseUrl),
+      siteCategories: (raw.siteCategory || inferCategoryFromUrl(baseUrl))
+        ? [raw.siteCategory || inferCategoryFromUrl(baseUrl)!]
+        : undefined,
       siteCategoryUrl: raw.siteCategoryUrl || (inferCategoryFromUrl(baseUrl) ? baseUrl : undefined),
       uploadDate: raw.uploadDate || pageUploadDate,
       views: raw.views,
@@ -1953,7 +2342,7 @@ export function discoverCrawlLinks(
       return;
     }
 
-    if (CATEGORY_URL_SEGMENT_RE.test(parsed.pathname)) {
+    if (isCategoryOrPlaylistUrl(parsed)) {
       if (categoryLinks.length < maxPerBucket) {
         seen.add(dedupeKey);
         categoryLinks.push(fetchUrl);

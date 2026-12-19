@@ -1,10 +1,14 @@
-import React, { useEffect, useRef } from 'react';
-import { ArrowLeft, Globe, Plus, Check } from 'lucide-react';
-import { CategoryShelf, MediaItem, SourceShelfGroup } from '../types/index.ts';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, ChevronRight, Globe, Plus, Check } from 'lucide-react';
+import { CategoryShelf, MediaItem, SavedWebsiteSource, SourceShelfGroup } from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from '../utils/safeUrl.ts';
+import { buildImageProxyUrl, canUseImageProxy } from '../utils/apiClient.ts';
 import { VideoPreviewSurface } from './VideoPreviewSurface.tsx';
 
 interface CategoriesViewProps {
+  savedSources?: SavedWebsiteSource[];
+  activeSourceFilter?: string;
+  onChangeSourceFilter?: (id: string) => void;
   sourceGroups: SourceShelfGroup[];
   shelves: CategoryShelf[];
   selectedKey: string | null;
@@ -25,6 +29,66 @@ const TILE_GRADIENTS = [
   'from-[#10303f] via-[#0c1c28] to-[#070b14]',
   'from-[#1b2b4b] via-[#101829] to-[#070b14]',
 ];
+
+const CategoryTileCard: React.FC<{
+  shelf: CategoryShelf;
+  grad: string;
+  onSelect: () => void;
+}> = ({ shelf, grad, onSelect }) => {
+  const rawPreview = shelf.items.find((i) => getSafeMediaUrl(i.thumbnail))?.thumbnail || '';
+  const safePreview = rawPreview ? getSafeMediaUrl(rawPreview) : '';
+  const [imgFailed, setImgFailed] = useState(false);
+  const [useProxyThumb, setUseProxyThumb] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+    setUseProxyThumb(false);
+  }, [safePreview]);
+
+  const activeSrc = safePreview
+    ? useProxyThumb && canUseImageProxy()
+      ? buildImageProxyUrl(safePreview)
+      : safePreview
+    : '';
+
+  const handleError = () => {
+    if (!useProxyThumb && safePreview && canUseImageProxy()) {
+      setUseProxyThumb(true);
+    } else {
+      setImgFailed(true);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className="group relative aspect-[16/10] w-full rounded-xl overflow-hidden text-left ring-1 ring-white/[0.08] hover:ring-[#1d7bf5]/70 transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d7bf5]"
+    >
+      {activeSrc && !imgFailed ? (
+        <img
+          src={activeSrc}
+          alt={shelf.name}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          onError={handleError}
+          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+        />
+      ) : (
+        <div className={`absolute inset-0 bg-gradient-to-br ${grad}`} />
+      )}
+      <div className="absolute inset-0 bg-gradient-to-t from-[#070b14]/95 via-[#070b14]/55 to-[#070b14]/25" />
+      <div className="relative z-10 h-full p-4 flex flex-col justify-end">
+        <h3 className="font-display text-base sm:text-lg font-bold text-white leading-tight line-clamp-2">
+          {shelf.name}
+        </h3>
+        <p className="text-xs text-slate-300 mt-1 tabular-nums">
+          {shelf.items.length} video{shelf.items.length === 1 ? '' : 's'}
+        </p>
+      </div>
+    </button>
+  );
+};
 
 const GridVideoCard: React.FC<{
   previewKey: string;
@@ -134,6 +198,9 @@ const GridVideoCard: React.FC<{
 };
 
 export const CategoriesView: React.FC<CategoriesViewProps> = ({
+  savedSources = [],
+  activeSourceFilter = 'all',
+  onChangeSourceFilter,
   sourceGroups,
   shelves,
   selectedKey,
@@ -147,14 +214,14 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
 }) => {
   const activeShelf = selectedKey ? shelves.find((s) => s.key === selectedKey) || null : null;
 
-  if (sourceGroups.length === 0) {
+  if (sourceGroups.length === 0 && savedSources.length === 0) {
     return (
       <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-16 text-center space-y-4">
         <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
           No categories loaded yet
         </h1>
         <p className="text-sm text-slate-400 max-w-md mx-auto">
-          Save up to 3 websites to automatically discover and load every video category separately.
+          Save up to 3 websites to automatically discover and load every video category and playlist separately.
         </p>
         <button
           type="button"
@@ -168,21 +235,35 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   }
 
   if (activeShelf) {
+    const activeGroup = sourceGroups.find((g) => g.sourceId === activeShelf.sourceId);
+    const siblingShelves = activeGroup ? activeGroup.shelves : shelves;
+
     return (
       <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-5">
+        <div className="space-y-4 border-b border-white/[0.07] pb-5">
           <div className="space-y-1.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => {
-                onActivatePreview(null);
-                onSelectKey(null);
-              }}
-              className="text-xs sm:text-sm font-medium text-[#6db5ff] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              All Categories
-            </button>
+            <nav aria-label="Category breadcrumb" className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-400 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  onActivatePreview(null);
+                  onSelectKey(null);
+                }}
+                className="font-medium text-[#6db5ff] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Categories
+              </button>
+              {activeShelf.sourceName && (
+                <>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                  <span className="text-slate-300 truncate">{activeShelf.sourceName}</span>
+                </>
+              )}
+              <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+              <span className="text-white font-medium truncate">{activeShelf.name}</span>
+            </nav>
+
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight truncate">
               {activeShelf.name}
             </h1>
@@ -191,6 +272,39 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
               {activeShelf.sourceName ? ` · ${activeShelf.sourceName}` : ''}
             </p>
           </div>
+
+          {/* 1-tap switcher across playlists/categories in this website */}
+          {siblingShelves.length > 1 && (
+            <div
+              className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1"
+              role="tablist"
+              aria-label="Switch category or playlist"
+            >
+              {siblingShelves.map((shelf) => {
+                const selected = shelf.key === activeShelf.key;
+                return (
+                  <button
+                    key={shelf.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => {
+                      onActivatePreview(null);
+                      onSelectKey(shelf.key);
+                    }}
+                    className={`h-8 px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-[#1d7bf5] text-white'
+                        : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+                    }`}
+                  >
+                    {shelf.name}
+                    <span className="ml-1.5 opacity-70 tabular-nums">{shelf.items.length}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
@@ -215,83 +329,107 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   }
 
   return (
-    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-10">
-      <div className="space-y-1">
-        <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
-          Browse Categories
-        </h1>
-        <p className="text-sm text-slate-400 tabular-nums">
-          {shelves.length} categor{shelves.length === 1 ? 'y' : 'ies'} kept separate across {sourceGroups.length} website{sourceGroups.length === 1 ? '' : 's'}
-        </p>
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-8">
+      <div className="space-y-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
+            Browse Categories
+          </h1>
+          <p className="text-sm text-slate-400 tabular-nums">
+            {shelves.length} categor{shelves.length === 1 ? 'y' : 'ies'} kept separate across {sourceGroups.length} website{sourceGroups.length === 1 ? '' : 's'}
+          </p>
+        </div>
+
+        {/* Clean Website Filter Strip directly inside Categories view */}
+        {savedSources.length > 1 && onChangeSourceFilter && (
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1" role="tablist" aria-label="Filter categories by website">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSourceFilter === 'all'}
+              onClick={() => {
+                onActivatePreview(null);
+                onChangeSourceFilter('all');
+              }}
+              className={`h-9 px-4 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                activeSourceFilter === 'all'
+                  ? 'bg-white text-[#070b14]'
+                  : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+              }`}
+            >
+              All Websites
+            </button>
+            {savedSources.map((src) => (
+              <button
+                key={src.id}
+                type="button"
+                role="tab"
+                aria-selected={activeSourceFilter === src.id}
+                onClick={() => {
+                  onActivatePreview(null);
+                  onChangeSourceFilter(src.id);
+                }}
+                className={`h-9 px-4 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeSourceFilter === src.id
+                    ? 'bg-[#1d7bf5] text-white'
+                    : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+                }`}
+              >
+                {src.name}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Strictly Separated Website Sections */}
-      {sourceGroups.map((group, groupIdx) => (
-        <section key={group.sourceId} className={`space-y-4 ${groupIdx > 0 ? 'pt-6 border-t border-white/[0.08]' : ''}`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-lg bg-[#1d7bf5]/15 text-[#6db5ff] flex items-center justify-center shrink-0">
-                <Globe className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
-                  {group.sourceName}
-                </h2>
-                <p className="text-xs text-slate-400 tabular-nums truncate">
-                  {[
-                    group.hostname || '',
-                    `${group.categoryCount} categor${group.categoryCount === 1 ? 'y' : 'ies'}`,
-                    `${group.videoCount} video${group.videoCount === 1 ? '' : 's'}`,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </p>
+      {sourceGroups.length === 0 ? (
+        <div className="py-12 text-center space-y-3">
+          <p className="text-sm text-slate-400">
+            No matching categories or playlists found.
+          </p>
+        </div>
+      ) : (
+        /* Strictly Separated Website Sections */
+        sourceGroups.map((group, groupIdx) => (
+          <section key={group.sourceId} className={`space-y-4 ${groupIdx > 0 ? 'pt-6 border-t border-white/[0.08]' : ''}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-[#1d7bf5]/15 text-[#6db5ff] flex items-center justify-center shrink-0">
+                  <Globe className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
+                    {group.sourceName}
+                  </h2>
+                  <p className="text-xs text-slate-400 tabular-nums truncate">
+                    {[
+                      group.hostname || '',
+                      `${group.categoryCount} categor${group.categoryCount === 1 ? 'y' : 'ies'}`,
+                      `${group.videoCount} video${group.videoCount === 1 ? '' : 's'}`,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-5">
-            {group.shelves.map((shelf, idx) => {
-              const previewThumb = shelf.items.find((i) => getSafeMediaUrl(i.thumbnail))?.thumbnail;
-              const safePreview = previewThumb ? getSafeMediaUrl(previewThumb) : '';
-              const grad = TILE_GRADIENTS[(idx + groupIdx * 2) % TILE_GRADIENTS.length];
-
-              return (
-                <button
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-5">
+              {group.shelves.map((shelf, idx) => (
+                <CategoryTileCard
                   key={shelf.key}
-                  type="button"
-                  onClick={() => {
+                  shelf={shelf}
+                  grad={TILE_GRADIENTS[(idx + groupIdx * 2) % TILE_GRADIENTS.length]}
+                  onSelect={() => {
                     onActivatePreview(null);
                     onSelectKey(shelf.key);
                   }}
-                  className="group relative aspect-[16/10] w-full rounded-xl overflow-hidden text-left ring-1 ring-white/[0.08] hover:ring-[#1d7bf5]/70 transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d7bf5]"
-                >
-                  {safePreview ? (
-                    <img
-                      src={safePreview}
-                      alt={shelf.name}
-                      referrerPolicy="no-referrer"
-                      loading="lazy"
-                      className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                  ) : (
-                    <div className={`absolute inset-0 bg-gradient-to-br ${grad}`} />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#070b14]/95 via-[#070b14]/55 to-[#070b14]/25" />
-                  <div className="relative z-10 h-full p-4 flex flex-col justify-end">
-                    <h3 className="font-display text-base sm:text-lg font-bold text-white leading-tight line-clamp-2">
-                      {shelf.name}
-                    </h3>
-                    <p className="text-xs text-slate-300 mt-1 tabular-nums">
-                      {shelf.items.length} video{shelf.items.length === 1 ? '' : 's'}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      ))}
+                />
+              ))}
+            </div>
+          </section>
+        ))
+      )}
     </div>
   );
 };

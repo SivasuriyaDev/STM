@@ -1,14 +1,40 @@
 import { CategoryShelf, MediaItem, SavedWebsiteSource, SiteCategory, SourceShelfGroup } from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from './safeUrl.ts';
+import { ensureItemEpisodeMetadata, sortEpisodesNaturally } from './episodeOrganizer.ts';
 
 export const MAX_SAVED_SOURCES = 3;
 
 export function toCategorySlug(name: string): string {
   return name
     .toLowerCase()
+    .replace(/&/g, ' and ')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 60);
+}
+
+const CANONICAL_CATEGORY_SYNONYMS: Record<string, string> = {
+  movie: 'movies',
+  film: 'movies',
+  films: 'movies',
+  series: 'tv-web-series',
+  'web-series': 'tv-web-series',
+  'tv-series': 'tv-web-series',
+  'tv-shows': 'tv-web-series',
+  shows: 'tv-web-series',
+  episodes: 'tv-web-series',
+  episode: 'tv-web-series',
+  documentary: 'documentaries',
+  trailer: 'trailers',
+  short: 'shorts',
+  clip: 'shorts',
+  clips: 'shorts',
+};
+
+export function toCanonicalCategoryKey(name: string): string {
+  const slug = toCategorySlug(name);
+  if (!slug) return '';
+  return CANONICAL_CATEGORY_SYNONYMS[slug] || slug;
 }
 
 /**
@@ -107,6 +133,8 @@ const GENERIC_SECTION_NAMES = new Set([
   'videos',
   'trending',
   'popular',
+  'index',
+  'uncategorized',
 ]);
 
 function isGenericSectionLabel(label?: string): boolean {
@@ -119,7 +147,7 @@ function mergeCategoryLabels(a?: string[], b?: string[], singleA?: string, singl
   const add = (val?: string) => {
     const clean = val?.trim();
     if (!clean) return;
-    const key = toCategorySlug(clean);
+    const key = toCanonicalCategoryKey(clean);
     if (key && !seen.has(key)) seen.set(key, clean);
   };
   for (const val of a || []) add(val);
@@ -153,7 +181,8 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
     return raw ? normalizeUrlKey(raw) : '';
   };
 
-  for (const item of filterVideoOnlyItems(existing)) {
+  for (const rawItem of filterVideoOnlyItems(existing)) {
+    const item = ensureItemEpisodeMetadata(rawItem);
     const key = makeKey(item.streamUrl);
     if (!key) continue;
     byKey.set(key, item);
@@ -161,7 +190,8 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
     if (dk) keyByDetailUrl.set(dk, key);
   }
 
-  for (const item of filterVideoOnlyItems(incoming)) {
+  for (const rawIncoming of filterVideoOnlyItems(incoming)) {
+    const item = ensureItemEpisodeMetadata(rawIncoming);
     const key = makeKey(item.streamUrl);
     if (!key) continue;
     const dk = detailKeyOf(item);
@@ -204,6 +234,11 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
           siteCategories: mergedCategories,
           sourceId: item.sourceId || prev.sourceId,
           sourceName: item.sourceName || prev.sourceName,
+          seriesKey: prev.seriesKey || item.seriesKey,
+          seriesTitle: prev.seriesTitle || item.seriesTitle,
+          seasonNumber: prev.seasonNumber ?? item.seasonNumber,
+          episodeNumber: prev.episodeNumber ?? item.episodeNumber,
+          episodeLabel: prev.episodeLabel || item.episodeLabel,
           qualityVariants: item.qualityVariants && item.qualityVariants.length > 0 ? item.qualityVariants : prev.qualityVariants,
         };
         if (matchedKey && matchedKey !== key) {
@@ -223,6 +258,8 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
           preferredCategory !== prev.siteCategory ||
           nextCatCount > prevCatCount ||
           (!prev.description && Boolean(item.description)) ||
+          (!prev.seriesKey && Boolean(item.seriesKey)) ||
+          (prev.episodeNumber === undefined && item.episodeNumber !== undefined) ||
           incomingHasMoreVariants ||
           (Boolean(item.drm) && !prev.drm) ||
           (Boolean(item.playLinkAttached) && !prev.playLinkAttached);
@@ -240,6 +277,11 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
             sourceId: prev.sourceId || item.sourceId,
             sourceName: prev.sourceName || item.sourceName,
             detailPageUrl: prev.detailPageUrl || item.detailPageUrl,
+            seriesKey: prev.seriesKey || item.seriesKey,
+            seriesTitle: prev.seriesTitle || item.seriesTitle,
+            seasonNumber: prev.seasonNumber ?? item.seasonNumber,
+            episodeNumber: prev.episodeNumber ?? item.episodeNumber,
+            episodeLabel: prev.episodeLabel || item.episodeLabel,
             qualityVariants: incomingHasMoreVariants ? item.qualityVariants : prev.qualityVariants,
             drm: item.drm || prev.drm,
             playLinkAttached: Boolean(prev.playLinkAttached || item.playLinkAttached),
@@ -270,7 +312,7 @@ export function mergeStage3PlayLink(
     (v) => v && v.mediaType === 'video' && v.playMode !== 'external' && Boolean(getSafeMediaUrl(v.streamUrl))
   );
 
-  const hydrated: MediaItem = {
+  const hydrated: MediaItem = ensureItemEpisodeMetadata({
     ...bestItem,
     id: catalogItem.id,
     title: catalogItem.title && catalogItem.title.length >= 4 ? catalogItem.title : bestItem.title,
@@ -278,7 +320,7 @@ export function mergeStage3PlayLink(
     backdrop: bestItem.backdrop || catalogItem.backdrop || bestItem.thumbnail || catalogItem.thumbnail,
     previewVideoUrl: catalogItem.previewVideoUrl || bestItem.previewVideoUrl,
     description: catalogItem.description || bestItem.description,
-    category: bestItem.category || catalogItem.category,
+    category: catalogItem.episodeNumber !== undefined ? 'TV & Web Series' : (bestItem.category || catalogItem.category),
     siteCategory: catalogItem.siteCategory || bestItem.siteCategory,
     siteCategoryUrl: catalogItem.siteCategoryUrl || bestItem.siteCategoryUrl,
     siteCategories: catalogItem.siteCategories,
@@ -286,9 +328,14 @@ export function mergeStage3PlayLink(
     sourceName: catalogItem.sourceName,
     detailPageUrl: catalogItem.detailPageUrl || catalogItem.streamUrl,
     playLinkAttached: true,
+    seriesKey: catalogItem.seriesKey || bestItem.seriesKey,
+    seriesTitle: catalogItem.seriesTitle || bestItem.seriesTitle,
+    seasonNumber: catalogItem.seasonNumber ?? bestItem.seasonNumber,
+    episodeNumber: catalogItem.episodeNumber ?? bestItem.episodeNumber,
+    episodeLabel: catalogItem.episodeLabel || bestItem.episodeLabel,
     drm: bestItem.drm || catalogItem.drm,
     qualityVariants: directVariants.length > 0 ? directVariants : undefined,
-  };
+  });
 
   return {
     updated: dedupeVideoItems(existingLibrary, [hydrated]),
@@ -485,7 +532,7 @@ export function buildCategoryShelves(
   // Seed metadata from discovered categories (strictly scoped per website sourceId)
   for (const cat of categories) {
     if (sourceFilterId !== 'all' && cat.sourceId && cat.sourceId !== sourceFilterId) continue;
-    const slug = toCategorySlug(cat.name || cat.slug);
+    const slug = toCanonicalCategoryKey(cat.name || cat.slug);
     if (!slug) continue;
     const key = makeShelfKey(cat.sourceId, slug);
     if (!shelves.has(key)) {
@@ -503,7 +550,8 @@ export function buildCategoryShelves(
     }
   }
 
-  for (const item of filteredVideos) {
+  for (const rawItem of filteredVideos) {
+    const item = ensureItemEpisodeMetadata(rawItem);
     const rawLabels =
       item.siteCategories && item.siteCategories.length > 0
         ? item.siteCategories
@@ -514,7 +562,7 @@ export function buildCategoryShelves(
     const labels = nonGeneric.length > 0 ? nonGeneric : rawLabels;
 
     for (const label of labels) {
-      const slug = toCategorySlug(label);
+      const slug = toCanonicalCategoryKey(label);
       if (!slug) continue;
       const key = makeShelfKey(item.sourceId, slug);
       let existing = shelves.get(key);
@@ -543,6 +591,12 @@ export function buildCategoryShelves(
 
   return Array.from(shelves.values())
     .filter((shelf) => shelf.items.length > 0)
+    .map((shelf) => ({
+      ...shelf,
+      items: shelf.items.some((i) => i.episodeNumber !== undefined)
+        ? sortEpisodesNaturally(shelf.items)
+        : shelf.items,
+    }))
     .sort((a, b) => {
       if (b.items.length !== a.items.length) return b.items.length - a.items.length;
       return a.name.localeCompare(b.name);

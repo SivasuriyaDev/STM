@@ -1512,83 +1512,44 @@ async function sandboxedProxyDrmLicense(targetUrl, method, bodyBuffer, clientReq
 }
 
 // src/services/mediaCategorizer.ts
+var SERIES_EPISODE_RE = /\b(?:episode|episodes|ep\.?\s*\d+|s\d{1,2}e\d{1,4}|season\s*\d+|web\s*series|tv\s*(?:show|series)|mini[-\s]?series|drama\s*series|chapters?\s*\d+)\b|\/(?:episode|episodes|ep|season|series|web-series|tv-shows?)[\/_-]/i;
+var ANIME_RE = /\b(?:anime|donghua|ova|ona|subbed|dubbed|cartoon|animation|animated\s+(?:series|film|movie)|manga)\b/i;
+var LIVE_SPORTS_RE = /\b(?:live\s*(?:stream|tv|channel|match|sports?)|iptv|24\/7|broadcast|cricket|football|soccer|tennis|nba|ufc|f1|formula\s*1|championship|highlights\s*live)\b/i;
+var MUSIC_AUDIO_RE = /\b(?:music|song|songs|audio|soundtrack|ost|album|concert|symphony|acoustic|remix|lofi|lo-fi|beats?|dj\s+mix|instrumental|melody|vocal|podcast)\b|\.(?:mp3|wav|flac|aac|m4a|opus)(?:[?#]|$)/i;
+var TRAILER_RE = /\b(?:trailer|teaser|sneak\s*peek|official\s*preview|first\s*look|promo)\b/i;
+var DOC_TECH_RE = /\b(?:documentary|documentaries|tech|technology|nature|wildlife|open\s*source|history|science|tutorial|deep\s*dive|behind\s*the\s*scenes|interview|conference|keynote|lecture)\b/i;
+var ACTION_SCIFI_RE = /\b(?:action|sci[-\s]?fi|scifi|space|robot|cyberpunk|vfx|cgi|war|combat|thriller|tears\s*of\s*steel|cosmos|superhero|martial\s*arts|adventure)\b/i;
+var SHORT_CLIP_RE = /\b(?:short|shorts|clip|clips|reels|highlight|highlights|scene|snippet|moment)\b/i;
 function categorizeMedia(title, description = "", durationSeconds = 0, streamUrl = "") {
   const text = `${title} ${description} ${streamUrl}`.toLowerCase();
-  const musicKeywords = [
-    "music",
-    "song",
-    "audio",
-    "soundtrack",
-    "album",
-    "concert",
-    "symphony",
-    "acoustic",
-    "remix",
-    "lofi",
-    "beat",
-    "dj",
-    "instrumental",
-    "melody",
-    "band",
-    "vocal",
-    ".mp3",
-    ".wav",
-    ".flac",
-    ".aac"
-  ];
-  if (musicKeywords.some((k) => text.includes(k))) {
+  if (LIVE_SPORTS_RE.test(text)) {
+    return "Live & Sports";
+  }
+  if (MUSIC_AUDIO_RE.test(text)) {
     return "Music & Audio";
   }
-  const trailerKeywords = ["trailer", "teaser", "sneak peek", "official preview", "first look", "promo"];
-  if (trailerKeywords.some((k) => text.includes(k))) {
+  if (TRAILER_RE.test(text)) {
     return "Trailers & Teasers";
   }
-  const shortKeywords = ["short", "clip", "reels", "highlight", "scene", "shorts", "snippet", "moment"];
-  if (shortKeywords.some((k) => text.includes(k)) || durationSeconds > 0 && durationSeconds <= 90) {
+  if (ANIME_RE.test(text)) {
+    return "Anime & Animation";
+  }
+  if (SERIES_EPISODE_RE.test(text)) {
+    return "TV & Web Series";
+  }
+  if (SHORT_CLIP_RE.test(text) || durationSeconds > 0 && durationSeconds <= 90) {
     return "Shorts & Clips";
   }
-  const actionKeywords = [
-    "action",
-    "sci-fi",
-    "scifi",
-    "space",
-    "fight",
-    "robot",
-    "cyberpunk",
-    "vfx",
-    "cgi",
-    "war",
-    "blender",
-    "combat",
-    "thriller",
-    "tears of steel",
-    "cosmos"
-  ];
-  if (actionKeywords.some((k) => text.includes(k))) {
+  if (ACTION_SCIFI_RE.test(text)) {
     return "Action & Sci-Fi";
   }
-  const docKeywords = [
-    "documentary",
-    "tech",
-    "technology",
-    "nature",
-    "wildlife",
-    "open source",
-    "history",
-    "science",
-    "tutorial",
-    "deep dive",
-    "behind the scenes",
-    "interview",
-    "conference"
-  ];
-  if (docKeywords.some((k) => text.includes(k))) {
+  if (DOC_TECH_RE.test(text)) {
     return "Documentaries & Tech";
   }
-  if (durationSeconds >= 600 || text.includes("movie") || text.includes("film") || text.includes("feature")) {
+  if (durationSeconds >= 600 || /\b(?:movie|movies|film|films|feature|cinema)\b/i.test(text)) {
     return "Movies & Features";
   }
-  if (durationSeconds <= 180) {
+  if (durationSeconds > 0 && durationSeconds <= 180) {
     return "Trailers & Teasers";
   }
   return "Movies & Features";
@@ -1796,6 +1757,146 @@ function extractDrmHintsFromText(rawText, baseUrl) {
   });
 }
 
+// src/utils/episodeOrganizer.ts
+var SEASON_EPISODE_RE = /\bS(?:eason)?\s*0*(\d{1,2})\s*[.\-_xX:\s]*E(?:p(?:isode)?)?\s*0*(\d{1,4})\b/i;
+var X_SEASON_EPISODE_RE = /(?:^|[^a-z0-9])0*(\d{1,2})[xX]0*(\d{1,4})(?:[^a-z0-9]|$)/;
+var EXPLICIT_EPISODE_RE = /\b(?:episode|episodes|ep\.?|epsiode|part|pt\.?|chapter|ch\.?|epi\.?)\s*#?\s*0*(\d{1,4})\b/i;
+var COMPACT_E_PREFIX_RE = /(?:^|[\s\-_|([])E0*(\d{1,4})(?:\b|$)/i;
+var TRAILING_EP_NUM_RE = /^(.*?)\s*(?:[-–—:|#]+|\bep\.?)\s*0*(\d{1,4})(?:\s*(?:of\s*\d+|4k|2160p|1080p|720p|480p|hd|fhd|uhd|sub|dub|eng|tam|hin|hindi|tamil|malayalam|telugu|\.[a-z0-9]{2,4}))*\s*$/i;
+var BARE_NUMBER_RE = /^0*(\d{1,4})$/;
+var URL_SEASON_EP_RE = /(?:^|[\/_\-.?&=])s(?:eason)?[-_]?0*(\d{1,2})[-_.]?e(?:p(?:isode)?)?[-_]?0*(\d{1,4})(?:[\/_\-.?&#]|$)/i;
+var URL_SEASON_PATH_RE = /\/season[-_]?0*(\d{1,2})\/(?:episode|ep|e)[-_]?0*(\d{1,4})(?:[\/.?#]|$)/i;
+var URL_EPISODE_RE = /(?:\/(?:episode|ep|part|chapter)[-_.]?0*(\d{1,4})(?:[\/.?#-]|$)|[?&](?:ep|episode|e|part)=0*(\d{1,4})(?:&|$))/i;
+var URL_SERIES_SLUG_RE = /\/(?:series|show|shows|tv|tv-shows|drama|anime|web-series|seasons?|watch|title|movie)\/([a-z0-9][a-z0-9_-]{1,80})(?:\/|$)/i;
+var EPISODE_CONTEXT_HINT_RE = /\b(?:episode|episodes|ep-list|episode-list|season|seasons|series|show|anime|chapter|chapters|part|parts|playlist)\b/i;
+var QUALITY_SUFFIX_STRIP_RE = /\b(?:2160p|4k|uhd|1440p|1080p|720p|480p|360p|240p|fhd|hd|sd|bluray|web-dl|webrip|hdtv|x264|x265|hevc|aac|esub|multi|dual\s*audio)\b/gi;
+var PAGINATION_FALSE_POSITIVE_RE = /(?:[?&](?:page|paged|pg|p)=\d+|\/(?:page|pg|pages)[/-]?\d+(?:\/|$))/i;
+function slugifySeriesKey(input) {
+  return (input || "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 72);
+}
+function cleanSeriesTitleCandidate(raw) {
+  return (raw || "").replace(/<[^>]*>/g, " ").replace(/\.[a-z0-9]{2,4}$/i, "").replace(SEASON_EPISODE_RE, " ").replace(X_SEASON_EPISODE_RE, " ").replace(EXPLICIT_EPISODE_RE, " ").replace(QUALITY_SUFFIX_STRIP_RE, " ").replace(/\b(?:season|series)\s*0*\d{1,2}\b/gi, " ").replace(/\(\s*\)|\[\s*\]/g, " ").replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, "").replace(/\s+/g, " ").trim();
+}
+function deriveSeriesNameFromUrl(url) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url, "https://placeholder.invalid");
+    const slugMatch = URL_SERIES_SLUG_RE.exec(parsed.pathname);
+    if (slugMatch && slugMatch[1]) {
+      const cleaned = slugMatch[1].replace(/[-_](?:season|s)\d+.*$/i, "").replace(/[-_](?:episode|ep|e)\d+.*$/i, "").replace(/[-_]+/g, " ").trim();
+      if (cleaned.length >= 2 && !/^\d+$/.test(cleaned)) {
+        return cleaned.replace(/\b\w/g, (c) => c.toUpperCase());
+      }
+    }
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i];
+      if (!p || /^(?:watch|video|videos|play|episode|episodes|season|s\d+|ep?\d+|\d+)$/i.test(p)) continue;
+      const cleaned = cleanSeriesTitleCandidate(p.replace(/[-_]+/g, " "));
+      if (cleaned.length >= 2 && !/^\d+$/.test(cleaned)) {
+        return cleaned.replace(/\b\w/g, (c) => c.toUpperCase());
+      }
+    }
+  } catch {
+  }
+  return "";
+}
+function formatEpisodeBadgeLabel(seasonNumber, episodeNumber) {
+  if (typeof episodeNumber === "number" && Number.isFinite(episodeNumber) && episodeNumber >= 0) {
+    if (typeof seasonNumber === "number" && Number.isFinite(seasonNumber) && seasonNumber > 0) {
+      return `S${seasonNumber} \xB7 Ep ${episodeNumber}`;
+    }
+    return `Episode ${episodeNumber}`;
+  }
+  if (typeof seasonNumber === "number" && Number.isFinite(seasonNumber) && seasonNumber > 0) {
+    return `Season ${seasonNumber}`;
+  }
+  return void 0;
+}
+function parseEpisodeMetadata(title, url = "", contextText = "") {
+  const safeTitle = (title || "").trim();
+  const safeUrl = (url || "").trim();
+  const safeContext = (contextText || "").trim();
+  if (safeUrl && PAGINATION_FALSE_POSITIVE_RE.test(safeUrl) && !URL_EPISODE_RE.test(safeUrl) && !URL_SEASON_EP_RE.test(safeUrl)) {
+    return { isEpisode: false };
+  }
+  let seasonNumber;
+  let episodeNumber;
+  let rawSeriesPart = "";
+  const seTitle = SEASON_EPISODE_RE.exec(safeTitle);
+  const xTitle = !seTitle ? X_SEASON_EPISODE_RE.exec(safeTitle) : null;
+  const expTitle = !seTitle && !xTitle ? EXPLICIT_EPISODE_RE.exec(safeTitle) : null;
+  const compTitle = !seTitle && !xTitle && !expTitle ? COMPACT_E_PREFIX_RE.exec(safeTitle) : null;
+  if (seTitle) {
+    seasonNumber = parseInt(seTitle[1], 10);
+    episodeNumber = parseInt(seTitle[2], 10);
+    rawSeriesPart = safeTitle.slice(0, seTitle.index);
+  } else if (xTitle) {
+    seasonNumber = parseInt(xTitle[1], 10);
+    episodeNumber = parseInt(xTitle[2], 10);
+    rawSeriesPart = safeTitle.slice(0, xTitle.index);
+  } else if (expTitle) {
+    episodeNumber = parseInt(expTitle[1], 10);
+    rawSeriesPart = safeTitle.slice(0, expTitle.index);
+    const seasonInTitle = /\bseason\s*0*(\d{1,2})\b/i.exec(safeTitle) || /\bseason\s*0*(\d{1,2})\b/i.exec(safeContext);
+    if (seasonInTitle) seasonNumber = parseInt(seasonInTitle[1], 10);
+  } else if (compTitle && (EPISODE_CONTEXT_HINT_RE.test(safeContext) || URL_EPISODE_RE.test(safeUrl) || safeTitle.slice(0, compTitle.index).trim().length >= 3)) {
+    episodeNumber = parseInt(compTitle[1], 10);
+    rawSeriesPart = safeTitle.slice(0, compTitle.index);
+  }
+  if (episodeNumber === void 0 && safeUrl) {
+    const uSeasonPath = URL_SEASON_PATH_RE.exec(safeUrl);
+    const uSeasonEp = !uSeasonPath ? URL_SEASON_EP_RE.exec(safeUrl) : null;
+    const uEp = !uSeasonPath && !uSeasonEp ? URL_EPISODE_RE.exec(safeUrl) : null;
+    if (uSeasonPath) {
+      seasonNumber = seasonNumber ?? parseInt(uSeasonPath[1], 10);
+      episodeNumber = parseInt(uSeasonPath[2], 10);
+    } else if (uSeasonEp) {
+      seasonNumber = seasonNumber ?? parseInt(uSeasonEp[1], 10);
+      episodeNumber = parseInt(uSeasonEp[2], 10);
+    } else if (uEp) {
+      episodeNumber = parseInt(uEp[1] || uEp[2], 10);
+    }
+  }
+  if (episodeNumber === void 0) {
+    const hasEpContext = EPISODE_CONTEXT_HINT_RE.test(safeContext) || EPISODE_CONTEXT_HINT_RE.test(safeUrl);
+    const bareMatch = BARE_NUMBER_RE.exec(safeTitle);
+    if (bareMatch && hasEpContext) {
+      const parsed = parseInt(bareMatch[1], 10);
+      if (parsed > 0 && parsed <= 2e3) {
+        episodeNumber = parsed;
+      }
+    } else if (hasEpContext) {
+      const trailingMatch = TRAILING_EP_NUM_RE.exec(safeTitle);
+      if (trailingMatch) {
+        const parsed = parseInt(trailingMatch[2], 10);
+        if (parsed > 0 && parsed < 1900) {
+          episodeNumber = parsed;
+          rawSeriesPart = trailingMatch[1];
+        }
+      }
+    }
+  }
+  if (episodeNumber === void 0 && seasonNumber === void 0) {
+    return { isEpisode: false };
+  }
+  let seriesTitle = cleanSeriesTitleCandidate(rawSeriesPart || safeTitle);
+  if (!seriesTitle || /^(?:episode|ep|part|chapter|season|watch|stream|video|full)$/i.test(seriesTitle) || /^\d+$/.test(seriesTitle)) {
+    const fromContext = cleanSeriesTitleCandidate(safeContext.replace(EPISODE_CONTEXT_HINT_RE, " "));
+    const fromUrl = deriveSeriesNameFromUrl(safeUrl);
+    seriesTitle = fromContext.length >= 2 ? fromContext : fromUrl || "Series";
+  }
+  const seriesKey = slugifySeriesKey(seriesTitle);
+  return {
+    isEpisode: true,
+    seriesKey: seriesKey || void 0,
+    seriesTitle: seriesTitle || void 0,
+    seasonNumber,
+    episodeNumber,
+    episodeLabel: formatEpisodeBadgeLabel(seasonNumber, episodeNumber)
+  };
+}
+
 // src/security/htmlSanitizer.ts
 var VIDEO_EXT_RE = /\.(?:mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|avi|flv)(?:[?#\/]|$)/i;
 var AUDIO_EXT_RE = /\.(?:mp3|m4a|wav|aac|flac|opus)(?:[?#\/]|$)/i;
@@ -2001,6 +2102,10 @@ var PAGINATION_TEXT_RE = /^(?:(?:go\s+to\s+)?page\s*\d+(?:\s*(?:of|\/)\s*\d+)?|p
 var PAGINATION_SUFFIX_TEXT_RE = /(?:^|[\s\-|–—:(])(?:page|pg\.?)\s*#?\s*\d+(?:\s*(?:of|\/)\s*\d+)?\)?$/i;
 var PAGINATION_CONTAINER_RE = /\b(?:pagination|pager|page-numbers|page-link|page-item|wp-pagenavi|nav-links|paginator|load-more|next-page|prev-page)\b/i;
 var PAGINATION_BLOCK_OPEN_RE = /<(nav|ul|ol|div|section)\b([^>]*\b(?:pagination|pager|page-numbers|wp-pagenavi|nav-links|paginator|load-more|next-page|prev-page)\b[^>]*)>/gi;
+var EPISODE_URL_RE = /(?:\/(?:episode|episodes|ep|s\d{1,2}e\d{1,4}|season-\d+|part-\d+|chapter-\d+)[-/]?\d*|[?&](?:ep|episode|e|part)=\d+)/i;
+var EPISODE_LINK_TEXT_RE = /^(?:(?:episode|ep\.?|part|pt\.?|chapter|ch\.?)\s*#?\s*\d{1,4}|s\d{1,2}\s*[.\-_x:\s]*e\d{1,4}|e\d{1,4})$/i;
+var EPISODE_CONTAINER_RE = /\b(?:episodes?|ep-list|episode-list|episode-grid|seasons?-list|chapter-list|playlist-episodes?)\b/i;
+var EPISODE_BLOCK_OPEN_RE = /<(ul|ol|div|section|nav)\b([^>]*\b(?:episodes?|ep-list|episode-list|episode-grid|seasons?-list|chapter-list|playlist-episodes?)\b[^>]*)>/gi;
 var ARCHIVE_INDEX_ROOT_RE = /^\/(?:categories|category|genres|genre|tags|tag|playlists|playlist|channels|channel|collections|collection|topics|catalog|catalogs|browse|trending|popular|latest|newest|top-rated|most-viewed|most-popular|featured|all-videos|videos|movies|films|shows|series)\/?$/i;
 var TRACKING_PARAMS = /* @__PURE__ */ new Set([
   "utm_source",
@@ -2212,6 +2317,8 @@ function normalizeCategoryName(raw) {
   if (SKIP_HEADING_SECTION_RE.test(name)) return "";
   if (PAGINATION_TEXT_RE.test(name)) return "";
   if (CATEGORY_PAGINATION_RE.test(name)) return "";
+  const SKIP_NOISE_CATEGORY_RE = /^(?:index|filter|sort|sort\s*by|select|choose|options?|menu|all\s*genres?|random)$/i;
+  if (SKIP_NOISE_CATEGORY_RE.test(name)) return "";
   return name;
 }
 function inferCategoryFromUrl(url) {
@@ -2278,8 +2385,12 @@ function classifyExtractedLink(rawUrl, options = {}) {
   const textClean = cleanText(options.linkText || "", 120);
   const anchorClassAndId = options.anchorAttrs ? `${extractAttr(options.anchorAttrs, "class") || ""} ${extractAttr(options.anchorAttrs, "id") || ""}` : "";
   const attrsAndContainer = `${anchorClassAndId} ${options.containerAttrs || ""}`;
-  if (/\b(?:next|prev|previous)\b/.test(relLower) || PAGINATION_URL_RE.test(pathAndQuery) || PAGINATION_CONTAINER_RE.test(attrsAndContainer) || PAGINATION_TEXT_RE.test(textClean) || PAGINATION_SUFFIX_TEXT_RE.test(textClean) || CATEGORY_PAGINATION_RE.test(textClean) || isTrailingNumericPageSegment(parsed, options.baseUrl) && (!textClean || PAGINATION_TEXT_RE.test(textClean) || PAGINATION_SUFFIX_TEXT_RE.test(textClean) || textClean.length <= 24)) {
+  const hasEpisodeSignal = EPISODE_URL_RE.test(pathAndQuery) || EPISODE_LINK_TEXT_RE.test(textClean) || EPISODE_CONTAINER_RE.test(attrsAndContainer) && /^\d{1,4}$/.test(textClean);
+  if (/\b(?:next|prev|previous)\b/.test(relLower) || PAGINATION_URL_RE.test(pathAndQuery) || PAGINATION_CONTAINER_RE.test(attrsAndContainer) || !hasEpisodeSignal && PAGINATION_TEXT_RE.test(textClean) || PAGINATION_SUFFIX_TEXT_RE.test(textClean) || CATEGORY_PAGINATION_RE.test(textClean) || !hasEpisodeSignal && isTrailingNumericPageSegment(parsed, options.baseUrl) && (!textClean || PAGINATION_TEXT_RE.test(textClean) || PAGINATION_SUFFIX_TEXT_RE.test(textClean) || textClean.length <= 24)) {
     return "page-link";
+  }
+  if (hasEpisodeSignal && !ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)) {
+    return "video-title";
   }
   if (/\b(?:tag|category)\b/.test(relLower) || /\b(?:cat-link|category-link|genre-link|tag-link|playlist-link|channel-link)\b/i.test(attrsAndContainer) || isCategoryOrPlaylistUrl(parsed) || ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)) {
     return "category-link";
@@ -2572,6 +2683,10 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
   const seenTitles = /* @__PURE__ */ new Set();
   const orphanMediaByNormUrl = /* @__PURE__ */ new Map();
   const pageCategory = inferCategoryFromUrl(baseUrl);
+  const pageTitleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized);
+  const docPageTitle = pageTitleMatch?.[1] ? cleanText(pageTitleMatch[1], 120) : "";
+  const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(sanitized);
+  const docH1Title = h1Match?.[1] ? cleanText(h1Match[1], 120) : "";
   const sectionHeadings = [];
   const headingScanRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
   let hsMatch;
@@ -2658,12 +2773,29 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
         insidePaginationContainer = true;
       }
     }
+    let insideEpisodeContainer = false;
+    EPISODE_BLOCK_OPEN_RE.lastIndex = 0;
+    let eBlockMatch;
+    let lastEpTag = "";
+    let lastEpEnd = -1;
+    while ((eBlockMatch = EPISODE_BLOCK_OPEN_RE.exec(beforeSlice)) !== null) {
+      lastEpTag = eBlockMatch[1].toLowerCase();
+      lastEpEnd = eBlockMatch.index + eBlockMatch[0].length;
+    }
+    if (lastEpTag && lastEpEnd >= 0) {
+      const afterEpOpen = beforeSlice.slice(lastEpEnd);
+      const closeEpRe = new RegExp(`<\\/${lastEpTag}\\b`, "i");
+      if (!closeEpRe.test(afterEpOpen)) {
+        insideEpisodeContainer = true;
+      }
+    }
+    const containerHint = `${insidePaginationContainer ? "pagination " : ""}${insideEpisodeContainer ? "episodes " : ""}`.trim();
     const earlyRole = classifyExtractedLink(fetchUrl, {
       baseUrl,
       linkText: rawInnerTextEarly || linkTitleAttrEarly,
       relAttr,
       anchorAttrs: attrs,
-      containerAttrs: insidePaginationContainer ? "pagination" : ""
+      containerAttrs: containerHint
     });
     if (earlyRole === "page-link" || earlyRole === "category-link") {
       continue;
@@ -2690,8 +2822,22 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
     const cleanedInnerTitle = rawInnerText.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "").replace(/\s+/g, " ").trim();
     const cleanedLinkTitle = linkTitleAttr.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, "").trim();
     const rawCandidateTitle = headingText || cleanedInnerTitle || imgAlt || cleanedLinkTitle;
-    const title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, "").trim();
-    if (!title || title.length < 3) {
+    let title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, "").trim();
+    const nearestSec = getNearestSection(match.index);
+    const anchorClassAndId = `${extractAttr(attrs, "class") || ""} ${extractAttr(attrs, "id") || ""}`;
+    const isEpisodeContainerOrUrl = insideEpisodeContainer || EPISODE_CONTAINER_RE.test(cardCtx.containerAttrs) || EPISODE_CONTAINER_RE.test(anchorClassAndId) || EPISODE_URL_RE.test(pathLower) || EPISODE_LINK_TEXT_RE.test(title);
+    const epContext = [nearestSec?.name || "", docH1Title || docPageTitle || "", insideEpisodeContainer ? "episodes" : "", cardCtx.containerAttrs].filter(Boolean).join(" ");
+    const parsedEp = parseEpisodeMetadata(title, fetchUrl, epContext);
+    const isEpisodeAnchor = parsedEp.isEpisode || isEpisodeContainerOrUrl;
+    if (isEpisodeAnchor && parsedEp.isEpisode && parsedEp.episodeNumber !== void 0) {
+      const bareEpOnly = /^(?:\d{1,4}|(?:episode|ep\.?|part|pt\.?|chapter|ch\.?)\s*#?\s*\d{1,4}|e\d{1,4}|s\d{1,2}\s*[.\-_x:\s]*e\d{1,4})$/i.test(title);
+      if (bareEpOnly && parsedEp.seriesTitle && parsedEp.seriesTitle !== "Series") {
+        title = parsedEp.seasonNumber ? `${parsedEp.seriesTitle} - S${parsedEp.seasonNumber} Episode ${parsedEp.episodeNumber}` : `${parsedEp.seriesTitle} - Episode ${parsedEp.episodeNumber}`;
+      } else if (/^\d{1,4}$/.test(title)) {
+        title = `Episode ${parseInt(title, 10)}`;
+      }
+    }
+    if (!title || title.length < 3 && !isEpisodeAnchor) {
       if (imgInfo.safeThumb || previewVideoUrl || duration) {
         const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
         orphanMediaByNormUrl.set(normKey, {
@@ -2702,8 +2848,8 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
       }
       continue;
     }
-    if (SKIP_CATALOG_TEXT_RE.test(title)) continue;
-    if (PAGINATION_TEXT_RE.test(title) || CATEGORY_PAGINATION_RE.test(title)) continue;
+    if (SKIP_CATALOG_TEXT_RE.test(title) && !isEpisodeAnchor) continue;
+    if (!isEpisodeAnchor && PAGINATION_TEXT_RE.test(title) || CATEGORY_PAGINATION_RE.test(title)) continue;
     if (/\bpage\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(title)) continue;
     const orphan = orphanMediaByNormUrl.get(normKey);
     const finalThumb = imgInfo.safeThumb || orphan?.thumbnail || "";
@@ -2721,22 +2867,21 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
     }
     if (results.length >= maxItems) continue;
     const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
-    if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage) continue;
+    if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage && !isEpisodeAnchor) continue;
     const finalRole = classifyExtractedLink(fetchUrl, {
       baseUrl,
       linkText: title,
       relAttr,
       anchorAttrs: attrs,
-      containerAttrs: cardCtx.containerAttrs,
-      hasCardMedia: Boolean(finalThumb || finalPreview || headingMatch),
+      containerAttrs: `${cardCtx.containerAttrs} ${containerHint}`.trim(),
+      hasCardMedia: Boolean(finalThumb || finalPreview || headingMatch || isEpisodeAnchor),
       rawSnippet: `<a ${attrs}>${inner}</a>`
     });
     if (finalRole === "page-link" || finalRole === "category-link") continue;
-    const titleKey = title.toLowerCase();
+    const titleKey = `${title.toLowerCase()}::${parsedEp.episodeNumber ?? ""}`;
     if (seenTitles.has(titleKey)) continue;
     seenTitles.add(titleKey);
-    const nearestSec = getNearestSection(match.index);
-    const siteCategory = pageCategory || inferCategoryFromUrl(fetchUrl) || nearestSec?.name;
+    const siteCategory = pageCategory || inferCategoryFromUrl(fetchUrl) || nearestSec?.name || (parsedEp.isEpisode && parsedEp.seriesTitle && parsedEp.seriesTitle !== "Series" ? parsedEp.seriesTitle : void 0);
     const siteCategoryUrl = pageCategory ? baseUrl : nearestSec?.url;
     const item = {
       streamUrl: fetchUrl,
@@ -2744,7 +2889,7 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
       mediaType: "video",
       format: "page",
       title,
-      description: `Click preview to find & play .mp4 or embedded stream from ${parsed.hostname}`,
+      description: parsedEp.episodeLabel ? `${parsedEp.seriesTitle || title} (${parsedEp.episodeLabel}) from ${parsed.hostname}` : `Click preview to find & play .mp4 or embedded stream from ${parsed.hostname}`,
       thumbnail: finalThumb || void 0,
       previewVideoUrl: finalPreview,
       duration: finalDuration,
@@ -2753,7 +2898,14 @@ function extractCatalogContentItems(rawHtml, baseUrl, maxItems = 60) {
       siteCategory,
       siteCategoryUrl,
       sourceKind: "catalog",
-      playMode: "direct"
+      playMode: "direct",
+      ...parsedEp.isEpisode ? {
+        seriesKey: parsedEp.seriesKey,
+        seriesTitle: parsedEp.seriesTitle,
+        seasonNumber: parsedEp.seasonNumber,
+        episodeNumber: parsedEp.episodeNumber,
+        episodeLabel: parsedEp.episodeLabel
+      } : {}
     };
     byNormUrl.set(normKey, item);
     results.push(item);
@@ -3359,6 +3511,14 @@ function extractMediaFromHtml(html, baseUrl, options = {}) {
     const safePreviewVideo = raw.previewVideoUrl ? resolveSafeHttpUrl(raw.previewVideoUrl, effectiveBaseUrl) : "";
     const validPreviewVideo = safePreviewVideo && isDirectPreviewVideoUrl(safePreviewVideo) ? safePreviewVideo : void 0;
     const itemDrm = isCatalogCard ? void 0 : sanitizeDrmConfig(raw.drm || (isEmbedPlayer ? void 0 : pageDrmHints));
+    const derivedEp = raw.episodeNumber !== void 0 || raw.seriesKey ? {
+      isEpisode: true,
+      seriesKey: raw.seriesKey,
+      seriesTitle: raw.seriesTitle,
+      seasonNumber: raw.seasonNumber,
+      episodeNumber: raw.episodeNumber,
+      episodeLabel: raw.episodeLabel
+    } : parseEpisodeMetadata(title, raw.detailPageUrl || cleanStream, `${raw.siteCategory || ""} ${desc}`);
     items.push({
       id: "media-" + Math.random().toString(36).substring(2, 9),
       title,
@@ -3391,6 +3551,13 @@ function extractMediaFromHtml(html, baseUrl, options = {}) {
       views: raw.views,
       qualityLabel: raw.qualityLabel || resolution,
       keywords,
+      ...derivedEp.isEpisode ? {
+        seriesKey: derivedEp.seriesKey,
+        seriesTitle: derivedEp.seriesTitle,
+        seasonNumber: derivedEp.seasonNumber,
+        episodeNumber: derivedEp.episodeNumber,
+        episodeLabel: derivedEp.episodeLabel
+      } : {},
       ...itemDrm ? { drm: itemDrm } : {},
       securityChecks: {
         ssrfClean: true,
@@ -4981,7 +5148,7 @@ async function startServer() {
             mp4Only: false,
             includeCatalog: false
           }).filter(
-            (i) => i.mediaType === "video" && ["mp4", "hls", "dash", "webm", "m4v", "mov", "ogv", "mkv"].includes(i.format.toLowerCase())
+            (i) => i.mediaType === "video" && ["mp4", "hls", "dash", "webm", "m4v", "mov", "ogv", "mkv", "avi", "flv", "ts"].includes(i.format.toLowerCase())
           );
           if (fallbackItems.length > 0) {
             items = fallbackItems;

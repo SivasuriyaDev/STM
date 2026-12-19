@@ -1,6 +1,7 @@
 import { MediaItem, MediaCategory, SiteCategory, DrmConfig } from '../types/index.ts';
 import { categorizeMedia } from '../services/mediaCategorizer.ts';
 import { extractDrmHintsFromText, sanitizeDrmConfig } from '../utils/drmSupport.ts';
+import { parseEpisodeMetadata } from '../utils/episodeOrganizer.ts';
 
 export interface ExtractedMediaRaw {
   streamUrl: string;
@@ -23,6 +24,11 @@ export interface ExtractedMediaRaw {
   siteCategoryUrl?: string;
   sourceKind?: 'stream' | 'download' | 'jsonld' | 'script' | 'online-player' | 'catalog';
   playMode?: 'direct' | 'external';
+  seriesKey?: string;
+  seriesTitle?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeLabel?: string;
   drm?: DrmConfig;
 }
 
@@ -268,6 +274,10 @@ const PAGINATION_TEXT_RE = /^(?:(?:go\s+to\s+)?page\s*\d+(?:\s*(?:of|\/)\s*\d+)?
 const PAGINATION_SUFFIX_TEXT_RE = /(?:^|[\s\-|–—:(])(?:page|pg\.?)\s*#?\s*\d+(?:\s*(?:of|\/)\s*\d+)?\)?$/i;
 const PAGINATION_CONTAINER_RE = /\b(?:pagination|pager|page-numbers|page-link|page-item|wp-pagenavi|nav-links|paginator|load-more|next-page|prev-page)\b/i;
 const PAGINATION_BLOCK_OPEN_RE = /<(nav|ul|ol|div|section)\b([^>]*\b(?:pagination|pager|page-numbers|wp-pagenavi|nav-links|paginator|load-more|next-page|prev-page)\b[^>]*)>/gi;
+const EPISODE_URL_RE = /(?:\/(?:episode|episodes|ep|s\d{1,2}e\d{1,4}|season-\d+|part-\d+|chapter-\d+)[-/]?\d*|[?&](?:ep|episode|e|part)=\d+)/i;
+const EPISODE_LINK_TEXT_RE = /^(?:(?:episode|ep\.?|part|pt\.?|chapter|ch\.?)\s*#?\s*\d{1,4}|s\d{1,2}\s*[.\-_x:\s]*e\d{1,4}|e\d{1,4})$/i;
+const EPISODE_CONTAINER_RE = /\b(?:episodes?|ep-list|episode-list|episode-grid|seasons?-list|chapter-list|playlist-episodes?)\b/i;
+const EPISODE_BLOCK_OPEN_RE = /<(ul|ol|div|section|nav)\b([^>]*\b(?:episodes?|ep-list|episode-list|episode-grid|seasons?-list|chapter-list|playlist-episodes?)\b[^>]*)>/gi;
 const ARCHIVE_INDEX_ROOT_RE = /^\/(?:categories|category|genres|genre|tags|tag|playlists|playlist|channels|channel|collections|collection|topics|catalog|catalogs|browse|trending|popular|latest|newest|top-rated|most-viewed|most-popular|featured|all-videos|videos|movies|films|shows|series)\/?$/i;
 const TRACKING_PARAMS = new Set([
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
@@ -571,6 +581,8 @@ export function normalizeCategoryName(raw: string): string {
   if (SKIP_HEADING_SECTION_RE.test(name)) return '';
   if (PAGINATION_TEXT_RE.test(name)) return '';
   if (CATEGORY_PAGINATION_RE.test(name)) return '';
+  const SKIP_NOISE_CATEGORY_RE = /^(?:index|filter|sort|sort\s*by|select|choose|options?|menu|all\s*genres?|random)$/i;
+  if (SKIP_NOISE_CATEGORY_RE.test(name)) return '';
   return name;
 }
 
@@ -635,7 +647,7 @@ function isTrailingNumericPageSegment(parsed: URL, baseUrl?: string): boolean {
  * 1) 'play-link' (direct .mp4/.m3u8/.mpd video files or embed players)
  * 2) 'page-link' (multi-page pagination links: ?page=2, /page/3/, Next, Prev, Page 2, .pagination)
  * 3) 'category-link' (category/genre/playlist/archive links)
- * 4) 'video-title' (individual video/watch/movie detail cards)
+ * 4) 'video-title' (individual video/watch/movie/episode detail cards)
  * 5) 'other' (general navigation/links)
  */
 export function classifyExtractedLink(
@@ -670,21 +682,32 @@ export function classifyExtractedLink(
     : '';
   const attrsAndContainer = `${anchorClassAndId} ${options.containerAttrs || ''}`;
 
+  const hasEpisodeSignal =
+    EPISODE_URL_RE.test(pathAndQuery) ||
+    EPISODE_LINK_TEXT_RE.test(textClean) ||
+    (EPISODE_CONTAINER_RE.test(attrsAndContainer) && /^\d{1,4}$/.test(textClean));
+
   // 1. Multiple-Page / Pagination Links — NEVER classify as video-title or category
   if (
     /\b(?:next|prev|previous)\b/.test(relLower) ||
     PAGINATION_URL_RE.test(pathAndQuery) ||
     PAGINATION_CONTAINER_RE.test(attrsAndContainer) ||
-    PAGINATION_TEXT_RE.test(textClean) ||
+    (!hasEpisodeSignal && PAGINATION_TEXT_RE.test(textClean)) ||
     PAGINATION_SUFFIX_TEXT_RE.test(textClean) ||
     CATEGORY_PAGINATION_RE.test(textClean) ||
-    (isTrailingNumericPageSegment(parsed, options.baseUrl) &&
+    (!hasEpisodeSignal &&
+      isTrailingNumericPageSegment(parsed, options.baseUrl) &&
       (!textClean || PAGINATION_TEXT_RE.test(textClean) || PAGINATION_SUFFIX_TEXT_RE.test(textClean) || textClean.length <= 24))
   ) {
     return 'page-link';
   }
 
-  // 2. Category / Playlist / Archive Index Links — NEVER classify as video-title
+  // 2. Episode Links (e.g. /series/show-name/episode-2 or inside .episode-list) — treat as playable/resolvable video-title
+  if (hasEpisodeSignal && !ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)) {
+    return 'video-title';
+  }
+
+  // 3. Category / Playlist / Archive Index Links — NEVER classify as video-title
   if (
     /\b(?:tag|category)\b/.test(relLower) ||
     /\b(?:cat-link|category-link|genre-link|tag-link|playlist-link|channel-link)\b/i.test(attrsAndContainer) ||
@@ -694,7 +717,7 @@ export function classifyExtractedLink(
     return 'category-link';
   }
 
-  // 3. Direct Play / Download Links (when not an article/card preview link unless explicitly a download action)
+  // 4. Direct Play / Download Links (when not an article/card preview link unless explicitly a download action)
   const hasExplicitDownloadSignal = hasDownloadSymbolOrHint(
     options.rawSnippet || options.anchorAttrs || '',
     options.hasCardMedia ? '' : textClean,
@@ -704,7 +727,7 @@ export function classifyExtractedLink(
     return 'play-link';
   }
 
-  // 4. Individual Video Title / Detail Page Card
+  // 5. Individual Video Title / Detail Page Card
   if (
     !SKIP_PATH_RE.test(pathAndQuery) &&
     !NON_HTML_EXT_RE.test(parsed.pathname) &&
@@ -1044,6 +1067,10 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
   const seenTitles = new Set<string>();
   const orphanMediaByNormUrl = new Map<string, { thumbnail?: string; previewVideoUrl?: string; duration?: number }>();
   const pageCategory = inferCategoryFromUrl(baseUrl);
+  const pageTitleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized);
+  const docPageTitle = pageTitleMatch?.[1] ? cleanText(pageTitleMatch[1], 120) : '';
+  const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(sanitized);
+  const docH1Title = h1Match?.[1] ? cleanText(h1Match[1], 120) : '';
 
   // Build ordered list of section headings (<h2>-<h4>), including headings wrapping links or "View All" links
   const sectionHeadings: Array<{ index: number; name: string; url?: string }> = [];
@@ -1128,7 +1155,7 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     const linkTitleAttrEarly = cleanText(extractAttr(attrs, 'title') || extractAttr(attrs, 'aria-label') || '', 140);
     const rawInnerTextEarly = cleanText(inner, 140);
 
-    // Check enclosing context before anchor for open pagination containers (e.g. <div class="pagination">...)
+    // Check enclosing context before anchor for open pagination or episode containers
     const windowStart = Math.max(0, match.index - 1200);
     const beforeSlice = sanitized.slice(windowStart, match.index);
     let insidePaginationContainer = false;
@@ -1148,13 +1175,32 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       }
     }
 
+    let insideEpisodeContainer = false;
+    EPISODE_BLOCK_OPEN_RE.lastIndex = 0;
+    let eBlockMatch: RegExpExecArray | null;
+    let lastEpTag = '';
+    let lastEpEnd = -1;
+    while ((eBlockMatch = EPISODE_BLOCK_OPEN_RE.exec(beforeSlice)) !== null) {
+      lastEpTag = eBlockMatch[1].toLowerCase();
+      lastEpEnd = eBlockMatch.index + eBlockMatch[0].length;
+    }
+    if (lastEpTag && lastEpEnd >= 0) {
+      const afterEpOpen = beforeSlice.slice(lastEpEnd);
+      const closeEpRe = new RegExp(`<\\/${lastEpTag}\\b`, 'i');
+      if (!closeEpRe.test(afterEpOpen)) {
+        insideEpisodeContainer = true;
+      }
+    }
+
+    const containerHint = `${insidePaginationContainer ? 'pagination ' : ''}${insideEpisodeContainer ? 'episodes ' : ''}`.trim();
+
     // Strictly reject pagination / multiple-page links and category/archive index links BEFORE extracting card media
     const earlyRole = classifyExtractedLink(fetchUrl, {
       baseUrl,
       linkText: rawInnerTextEarly || linkTitleAttrEarly,
       relAttr,
       anchorAttrs: attrs,
-      containerAttrs: insidePaginationContainer ? 'pagination' : '',
+      containerAttrs: containerHint,
     });
     if (earlyRole === 'page-link' || earlyRole === 'category-link') {
       continue;
@@ -1195,10 +1241,35 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     const cleanedLinkTitle = linkTitleAttr.replace(/^(?:permanent\s+link\s+to|permalink\s+to|read\s+more\s+about|view\s+all\s+posts\s+in)\s+/i, '').trim();
 
     const rawCandidateTitle = headingText || cleanedInnerTitle || imgAlt || cleanedLinkTitle;
-    const title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, '').trim();
+    let title = rawCandidateTitle.replace(/^(?:permanent\s+link\s+to|permalink\s+to)\s+/i, '').trim();
+
+    const nearestSec = getNearestSection(match.index);
+    const anchorClassAndId = `${extractAttr(attrs, 'class') || ''} ${extractAttr(attrs, 'id') || ''}`;
+    const isEpisodeContainerOrUrl =
+      insideEpisodeContainer ||
+      EPISODE_CONTAINER_RE.test(cardCtx.containerAttrs) ||
+      EPISODE_CONTAINER_RE.test(anchorClassAndId) ||
+      EPISODE_URL_RE.test(pathLower) ||
+      EPISODE_LINK_TEXT_RE.test(title);
+
+    const epContext = [nearestSec?.name || '', docH1Title || docPageTitle || '', insideEpisodeContainer ? 'episodes' : '', cardCtx.containerAttrs].filter(Boolean).join(' ');
+    const parsedEp = parseEpisodeMetadata(title, fetchUrl, epContext);
+    const isEpisodeAnchor = parsedEp.isEpisode || isEpisodeContainerOrUrl;
+
+    // Normalize short numeric or bare "Ep 1" episode links using the series title so they display clearly in the library
+    if (isEpisodeAnchor && parsedEp.isEpisode && parsedEp.episodeNumber !== undefined) {
+      const bareEpOnly = /^(?:\d{1,4}|(?:episode|ep\.?|part|pt\.?|chapter|ch\.?)\s*#?\s*\d{1,4}|e\d{1,4}|s\d{1,2}\s*[.\-_x:\s]*e\d{1,4})$/i.test(title);
+      if (bareEpOnly && parsedEp.seriesTitle && parsedEp.seriesTitle !== 'Series') {
+        title = parsedEp.seasonNumber
+          ? `${parsedEp.seriesTitle} - S${parsedEp.seasonNumber} Episode ${parsedEp.episodeNumber}`
+          : `${parsedEp.seriesTitle} - Episode ${parsedEp.episodeNumber}`;
+      } else if (/^\d{1,4}$/.test(title)) {
+        title = `Episode ${parseInt(title, 10)}`;
+      }
+    }
 
     // If this anchor is just an image wrapper with no title, stash its thumbnail/preview for the sibling title anchor
-    if (!title || title.length < 3) {
+    if (!title || (title.length < 3 && !isEpisodeAnchor)) {
       if (imgInfo.safeThumb || previewVideoUrl || duration) {
         const prevOrphan = orphanMediaByNormUrl.get(normKey) || {};
         orphanMediaByNormUrl.set(normKey, {
@@ -1210,8 +1281,8 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       continue;
     }
 
-    if (SKIP_CATALOG_TEXT_RE.test(title)) continue;
-    if (PAGINATION_TEXT_RE.test(title) || CATEGORY_PAGINATION_RE.test(title)) continue;
+    if (SKIP_CATALOG_TEXT_RE.test(title) && !isEpisodeAnchor) continue;
+    if ((!isEpisodeAnchor && PAGINATION_TEXT_RE.test(title)) || CATEGORY_PAGINATION_RE.test(title)) continue;
 
     // Also skip titles that explicitly indicate paginated index links (e.g. "Action Videos - Page 2")
     if (/\bpage\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(title)) continue;
@@ -1235,30 +1306,30 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
     if (results.length >= maxItems) continue;
 
-    // Require either a preview thumbnail, a preview video clip, or a heading/media-hinted path so nav/page links don't pollute the catalog
+    // Require either a preview thumbnail, a preview video clip, a heading/media-hinted path, OR a verified episode link
     const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
-    if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage) continue;
+    if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage && !isEpisodeAnchor) continue;
 
     const finalRole = classifyExtractedLink(fetchUrl, {
       baseUrl,
       linkText: title,
       relAttr,
       anchorAttrs: attrs,
-      containerAttrs: cardCtx.containerAttrs,
-      hasCardMedia: Boolean(finalThumb || finalPreview || headingMatch),
+      containerAttrs: `${cardCtx.containerAttrs} ${containerHint}`.trim(),
+      hasCardMedia: Boolean(finalThumb || finalPreview || headingMatch || isEpisodeAnchor),
       rawSnippet: `<a ${attrs}>${inner}</a>`,
     });
     if (finalRole === 'page-link' || finalRole === 'category-link') continue;
 
-    const titleKey = title.toLowerCase();
+    const titleKey = `${title.toLowerCase()}::${parsedEp.episodeNumber ?? ''}`;
     if (seenTitles.has(titleKey)) continue;
     seenTitles.add(titleKey);
 
-    const nearestSec = getNearestSection(match.index);
     const siteCategory =
       pageCategory ||
       inferCategoryFromUrl(fetchUrl) ||
-      nearestSec?.name;
+      nearestSec?.name ||
+      (parsedEp.isEpisode && parsedEp.seriesTitle && parsedEp.seriesTitle !== 'Series' ? parsedEp.seriesTitle : undefined);
     const siteCategoryUrl = pageCategory ? baseUrl : nearestSec?.url;
 
     const item: ExtractedMediaRaw = {
@@ -1267,7 +1338,9 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       mediaType: 'video',
       format: 'page',
       title,
-      description: `Click preview to find & play .mp4 or embedded stream from ${parsed.hostname}`,
+      description: parsedEp.episodeLabel
+        ? `${parsedEp.seriesTitle || title} (${parsedEp.episodeLabel}) from ${parsed.hostname}`
+        : `Click preview to find & play .mp4 or embedded stream from ${parsed.hostname}`,
       thumbnail: finalThumb || undefined,
       previewVideoUrl: finalPreview,
       duration: finalDuration,
@@ -1277,6 +1350,15 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
       siteCategoryUrl,
       sourceKind: 'catalog',
       playMode: 'direct',
+      ...(parsedEp.isEpisode
+        ? {
+            seriesKey: parsedEp.seriesKey,
+            seriesTitle: parsedEp.seriesTitle,
+            seasonNumber: parsedEp.seasonNumber,
+            episodeNumber: parsedEp.episodeNumber,
+            episodeLabel: parsedEp.episodeLabel,
+          }
+        : {}),
     };
     byNormUrl.set(normKey, item);
     results.push(item);
@@ -2095,6 +2177,17 @@ export function extractMediaFromHtml(
     const safePreviewVideo = raw.previewVideoUrl ? resolveSafeHttpUrl(raw.previewVideoUrl, effectiveBaseUrl) : '';
     const validPreviewVideo = safePreviewVideo && isDirectPreviewVideoUrl(safePreviewVideo) ? safePreviewVideo : undefined;
     const itemDrm = isCatalogCard ? undefined : sanitizeDrmConfig(raw.drm || (isEmbedPlayer ? undefined : pageDrmHints));
+    const derivedEp =
+      raw.episodeNumber !== undefined || raw.seriesKey
+        ? {
+            isEpisode: true,
+            seriesKey: raw.seriesKey,
+            seriesTitle: raw.seriesTitle,
+            seasonNumber: raw.seasonNumber,
+            episodeNumber: raw.episodeNumber,
+            episodeLabel: raw.episodeLabel,
+          }
+        : parseEpisodeMetadata(title, raw.detailPageUrl || cleanStream, `${raw.siteCategory || ''} ${desc}`);
 
     items.push({
       id: 'media-' + Math.random().toString(36).substring(2, 9),
@@ -2130,6 +2223,15 @@ export function extractMediaFromHtml(
       views: raw.views,
       qualityLabel: raw.qualityLabel || resolution,
       keywords,
+      ...(derivedEp.isEpisode
+        ? {
+            seriesKey: derivedEp.seriesKey,
+            seriesTitle: derivedEp.seriesTitle,
+            seasonNumber: derivedEp.seasonNumber,
+            episodeNumber: derivedEp.episodeNumber,
+            episodeLabel: derivedEp.episodeLabel,
+          }
+        : {}),
       ...(itemDrm ? { drm: itemDrm } : {}),
       securityChecks: {
         ssrfClean: true,

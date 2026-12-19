@@ -1,10 +1,15 @@
 export type MediaCategory =
   | 'Movies & Features'
+  | 'TV & Web Series'
+  | 'Anime & Animation'
   | 'Music & Audio'
   | 'Action & Sci-Fi'
   | 'Trailers & Teasers'
   | 'Documentaries & Tech'
+  | 'Live & Sports'
   | 'Shorts & Clips';
+
+export type PlayerEnginePreference = 'auto' | 'native' | 'web';
 
 export type DrmSystemType = 'auto' | 'widevine' | 'playready' | 'clearkey' | 'fairplay';
 
@@ -56,6 +61,11 @@ export interface MediaItem {
   keywords?: string[];
   qualityVariants?: MediaItem[];
   playLinkAttached?: boolean;
+  seriesKey?: string;
+  seriesTitle?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeLabel?: string;
   drm?: DrmConfig;
   securityChecks: {
     ssrfClean: boolean;

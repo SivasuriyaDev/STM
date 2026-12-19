@@ -25,14 +25,19 @@ import {
   AlertTriangle,
   KeyRound,
   ShieldCheck,
+  SkipBack,
+  SkipForward,
+  Tv,
+  Layers,
 } from 'lucide-react';
-import { DrmConfig, DrmSystemType, MediaItem, VpnConfig, VpnLocation } from '../types/index.ts';
+import { DrmConfig, DrmSystemType, MediaItem, PlayerEnginePreference, VpnConfig, VpnLocation } from '../types/index.ts';
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
 import {
   buildDrmLicenseProxyUrl,
   buildMediaProxyUrl,
   canUseDrmLicenseProxy,
   canUseMediaProxy,
+  isNativeAndroidApp,
 } from '../utils/apiClient.ts';
 import {
   collectPlayableFallbackCandidates,
@@ -63,6 +68,18 @@ import {
   isValidQualityTier,
   selectInitialQualityOption,
 } from '../utils/playerOptions.ts';
+import { getSeriesPlaybackContext } from '../utils/episodeOrganizer.ts';
+import {
+  NativePlayerSession,
+  buildAndroidExternalPlayerIntentUrl,
+  buildNativePlayerOptions,
+  isAndroidBrowserOrDevice,
+  isBrowserUnsupportedMediaError,
+  launchNativeVideoPlayer,
+  loadStoredPlayerEngine,
+  saveStoredPlayerEngine,
+  shouldUseNativeExoPlayer,
+} from '../utils/nativePlayer.ts';
 
 let shakaPolyfillsInstalled = false;
 
@@ -93,12 +110,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onRefreshMedia,
   onUpdateMediaDrm,
   isResolving = false,
+  vpnConfig,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const shakaRef = useRef<shaka.Player | null>(null);
   const shakaDestroyPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const nativeSessionRef = useRef<NativePlayerSession | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const qualityMenuRef = useRef<HTMLDivElement>(null);
   const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -117,6 +136,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [showQueue, setShowQueue] = useState(false);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+
+  // Player engine preference (Auto launches Native Android ExoPlayer in APK; Web uses HTML5/HLS/Shaka)
+  const [playerEngine, setPlayerEngine] = useState<PlayerEnginePreference>(() => loadStoredPlayerEngine());
+  const [nativeStatus, setNativeStatus] = useState<'idle' | 'launching' | 'active' | 'ended' | 'error'>('idle');
+  const [nativeErrorMsg, setNativeErrorMsg] = useState<string | null>(null);
+  const [nativeLaunchNonce, setNativeLaunchNonce] = useState(0);
 
   // Automatic playback recovery state (direct -> media proxy -> mirror candidates -> re-resolve)
   const [candidateIdx, setCandidateIdx] = useState(0);
@@ -175,6 +200,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const isPageCard = isUnplayablePageItem(media);
   const isExternalPlayer = isExternalEmbedItem(media);
 
+  const isNativeAndroid = isNativeAndroidApp();
+  const isAndroidEnv = isNativeAndroid || isAndroidBrowserOrDevice();
+  const seriesContext = useMemo(
+    () => getSeriesPlaybackContext(media, playlist),
+    [media, playlist]
+  );
+
   // Re-evaluate initial quality & recovery state whenever media or resolved stream URL changes
   useEffect(() => {
     if (!media) return;
@@ -193,6 +225,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setCandidateIdx(0);
     setUseProxy(false);
     setPlaybackErrorMsg(null);
+    setNativeStatus('idle');
+    setNativeErrorMsg(null);
     setPlaybackStatus(isUnplayablePageItem(media) || isExternalEmbedItem(media) ? 'idle' : 'loading');
     const cleanDrm = sanitizeDrmConfig(media.drm);
     const nextDrmKey = JSON.stringify(cleanDrm || null);
@@ -244,6 +278,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     activeCandidate && shouldUseShakaEngine(activeCandidate.url, activeCandidate.format, localDrm)
   );
   const drmBadgeText = getDrmBadgeLabel(localDrm);
+  const hasDrmLock = hasDrmConfiguration(localDrm);
+
+  const useNativePlayer = Boolean(
+    !isPageCard &&
+      !isExternalPlayer &&
+      !isResolving &&
+      !isRefreshingLink &&
+      rawCandidateUrl &&
+      !hasDrmLock &&
+      shouldUseNativeExoPlayer(media, isNativeAndroid, playerEngine)
+  );
+
+  const externalIntentUrl = useMemo(
+    () => buildAndroidExternalPlayerIntentUrl(rawCandidateUrl || media?.streamUrl || '', media?.title || 'Video'),
+    [rawCandidateUrl, media?.streamUrl, media?.title]
+  );
+
+  const isUnsupportedFormatError = isBrowserUnsupportedMediaError(
+    undefined,
+    playbackErrorMsg,
+    rawCandidateUrl,
+    activeCandidate?.format || media?.format
+  );
 
   const activeStreamUrl = useMemo(() => {
     if (!media || !rawCandidateUrl) return '';
@@ -385,6 +442,91 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   }, [playbackRate, media]);
 
+  const handleSwitchPlayerEngine = useCallback(
+    (nextEngine: PlayerEnginePreference) => {
+      saveStoredPlayerEngine(nextEngine);
+      setPlayerEngine(nextEngine);
+      if (nextEngine === 'web') {
+        void nativeSessionRef.current?.cleanup();
+        nativeSessionRef.current = null;
+        setNativeStatus('idle');
+        setNativeErrorMsg(null);
+        setPlaybackStatus('loading');
+        setPlaybackErrorMsg(null);
+        setRetryNonce((n) => n + 1);
+      } else {
+        if (hlsRef.current) {
+          hlsRef.current.destroy();
+          hlsRef.current = null;
+        }
+        if (shakaRef.current) {
+          void shakaRef.current.destroy().catch(() => {});
+          shakaRef.current = null;
+        }
+        setNativeErrorMsg(null);
+        setNativeLaunchNonce((n) => n + 1);
+      }
+    },
+    []
+  );
+
+  // Launch Native Android ExoPlayer automatically when inside Capacitor Android APK
+  useEffect(() => {
+    if (!useNativePlayer || !media || media.mediaType !== 'video' || !rawCandidateUrl) {
+      if (nativeSessionRef.current) {
+        void nativeSessionRef.current.cleanup();
+        nativeSessionRef.current = null;
+      }
+      return;
+    }
+
+    const opts = buildNativePlayerOptions(media, rawCandidateUrl, vpnConfig?.stealthUserAgent);
+    if (!opts) {
+      setNativeStatus('error');
+      setNativeErrorMsg('Invalid or unsupported video stream URL.');
+      return;
+    }
+
+    let cancelled = false;
+    setNativeStatus('launching');
+    setNativeErrorMsg(null);
+
+    launchNativeVideoPlayer(opts, {
+      onReady: () => {
+        if (!cancelled) setNativeStatus('active');
+      },
+      onEnded: () => {
+        if (cancelled) return;
+        setNativeStatus('ended');
+        if (seriesContext.nextEpisode) {
+          onSelectFromPlaylist(seriesContext.nextEpisode);
+        }
+      },
+      onExit: () => {
+        if (!cancelled) setNativeStatus('idle');
+      },
+    }).then((session) => {
+      if (cancelled) {
+        void session.cleanup();
+        return;
+      }
+      nativeSessionRef.current = session;
+      if (!session.ok) {
+        setNativeStatus('error');
+        setNativeErrorMsg(session.error || 'Native Android ExoPlayer could not play this stream.');
+      } else {
+        setNativeStatus('active');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      const existing = nativeSessionRef.current;
+      nativeSessionRef.current = null;
+      if (existing) void existing.cleanup();
+    };
+  }, [useNativePlayer, media?.id, rawCandidateUrl, nativeLaunchNonce, vpnConfig?.stealthUserAgent]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Attach Shaka Player (DASH + Widevine/PlayReady/ClearKey/FairPlay DRM), HLS.js, or direct HTML5 stream cleanly
   useEffect(() => {
     if (hlsRef.current) {
@@ -397,7 +539,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
 
     const el = videoRef.current;
-    if (!media || media.mediaType !== 'video' || isPageCard || isExternalPlayer || !el || !rawCandidateUrl) {
+    if (useNativePlayer || !media || media.mediaType !== 'video' || isPageCard || isExternalPlayer || !el || !rawCandidateUrl) {
       return;
     }
 
@@ -641,7 +783,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         })
         .catch(() => setIsPlaying(false));
     }
-  }, [activeStreamUrl, rawCandidateUrl, isHlsStream, useShakaEngine, localDrmKey, useProxy, isPageCard, isExternalPlayer, media?.id, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [useNativePlayer, activeStreamUrl, rawCandidateUrl, isHlsStream, useShakaEngine, localDrmKey, useProxy, isPageCard, isExternalPlayer, media?.id, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Close quality menu on outside click
   useEffect(() => {
@@ -910,6 +1052,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const handleClose = () => {
+    if (nativeSessionRef.current) {
+      void nativeSessionRef.current.cleanup();
+      nativeSessionRef.current = null;
+    }
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -947,16 +1093,37 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       >
         {/* Top Bar */}
         <div className="shrink-0 z-30 px-3 sm:px-4 py-2.5 sm:py-3 bg-[#090f1d] border-b border-white/[0.08] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <h3 className="font-display text-white font-bold text-sm sm:text-base truncate">
               {media.title}
             </h3>
-            <span className="hidden sm:inline text-xs text-slate-400 shrink-0">
+            {media.episodeLabel && (
+              <span className="text-xs font-semibold text-[#6db5ff] shrink-0 tabular-nums">
+                {media.episodeLabel}
+              </span>
+            )}
+            <span className="hidden md:inline text-xs text-slate-400 shrink-0">
               {media.siteCategory || media.category}
             </span>
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {isVideo && !isPageCard && !isExternalPlayer && isNativeAndroid && !hasDrmLock && (
+              <button
+                type="button"
+                onClick={() => handleSwitchPlayerEngine(useNativePlayer ? 'web' : 'native')}
+                className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
+                  useNativePlayer
+                    ? 'bg-[#1d7bf5] text-white'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
+                }`}
+                title={useNativePlayer ? 'Switch to in-app Web Player' : 'Play with Native Android ExoPlayer'}
+                aria-label={useNativePlayer ? 'Switch to Web Player' : 'Switch to Native Player'}
+              >
+                <Tv className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{useNativePlayer ? 'Native' : 'Web'}</span>
+              </button>
+            )}
             {isVideo && !isPageCard && !isExternalPlayer && (
               <button
                 type="button"
@@ -996,11 +1163,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
                 showQueue ? 'bg-[#1d7bf5] text-white' : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
               }`}
-              title="Toggle Up Next Queue"
+              title={seriesContext.isSeries ? 'Toggle Episodes' : 'Toggle Up Next Queue'}
               aria-label="Toggle playback queue"
             >
-              <ListMusic className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Up Next</span>
+              {seriesContext.isSeries ? <Layers className="w-3.5 h-3.5" /> : <ListMusic className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">
+                {seriesContext.isSeries ? `Episodes (${seriesContext.episodes.length})` : 'Up Next'}
+              </span>
             </button>
             <button
               type="button"
@@ -1026,8 +1195,89 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               <Loader2 className="w-9 h-9 text-[#3b9eff] animate-spin" />
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-white">Finding playable video stream...</p>
-                <p className="text-xs text-slate-400">Checking MP4, HLS (.m3u8), and mirror links safely</p>
+                <p className="text-xs text-slate-400">Checking MP4, HLS (.m3u8), MKV, and mirror links safely</p>
               </div>
+            </div>
+          ) : useNativePlayer ? (
+            <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
+              {safePosterUrl && (
+                <img
+                  src={safePosterUrl}
+                  alt={media.title}
+                  referrerPolicy="no-referrer"
+                  className="w-52 h-32 object-cover rounded-xl border border-white/10 shadow-lg opacity-85"
+                />
+              )}
+              <div className="space-y-1 max-w-md">
+                <p className="text-sm font-semibold text-white flex items-center justify-center gap-2">
+                  <Tv className="w-4 h-4 text-[#6db5ff]" />
+                  <span>
+                    {nativeStatus === 'launching'
+                      ? 'Opening Native Android ExoPlayer...'
+                      : nativeStatus === 'active'
+                      ? 'Playing in Native Android ExoPlayer'
+                      : nativeStatus === 'ended'
+                      ? 'Episode playback finished'
+                      : nativeStatus === 'error'
+                      ? 'Native ExoPlayer could not open stream'
+                      : 'Native Android ExoPlayer Ready'}
+                  </span>
+                </p>
+                <p className="text-xs text-slate-400">
+                  {nativeErrorMsg ||
+                    'Hardware-accelerated Android video engine supports MP4, MKV, TS, AVI, FLV, and HLS with PiP.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNativeLaunchNonce((n) => n + 1)}
+                  className="h-9 px-4 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  <span>{nativeStatus === 'active' ? 'Relaunch Native Player' : 'Play in Native Player'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchPlayerEngine('web')}
+                  className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 text-xs font-semibold transition cursor-pointer"
+                >
+                  Switch to Web Player
+                </button>
+                {externalIntentUrl && (
+                  <a
+                    href={externalIntentUrl}
+                    className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                  >
+                    <span>External App</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+              {(seriesContext.prevEpisode || seriesContext.nextEpisode) && (
+                <div className="flex items-center gap-2 pt-1">
+                  {seriesContext.prevEpisode && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectFromPlaylist(seriesContext.prevEpisode!)}
+                      className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <SkipBack className="w-3.5 h-3.5" />
+                      <span>{seriesContext.prevEpisode.episodeLabel || 'Prev Episode'}</span>
+                    </button>
+                  )}
+                  {seriesContext.nextEpisode && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectFromPlaylist(seriesContext.nextEpisode!)}
+                      className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>{seriesContext.nextEpisode.episodeLabel || 'Next Episode'}</span>
+                      <SkipForward className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           ) : isExternalPlayer ? (
             <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
@@ -1203,16 +1453,45 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     <AlertTriangle className="w-5 h-5 text-amber-300" />
                   </div>
                   <div className="space-y-1 max-w-md">
-                    <p className="text-sm font-semibold text-white">Unable to play this video stream</p>
+                    <p className="text-sm font-semibold text-white">
+                      {isUnsupportedFormatError
+                        ? 'Format not supported by Web browser'
+                        : 'Unable to play this video stream'}
+                    </p>
                     <p className="text-xs text-slate-400">
-                      {playbackErrorMsg || 'The remote host blocked playback or returned an unsupported stream.'}
+                      {isUnsupportedFormatError
+                        ? 'This video uses a container or codec (such as MKV, AVI, TS, or HEVC) that web browsers cannot decode natively. Use Native ExoPlayer or an external Android video player.'
+                        : playbackErrorMsg || 'The remote host blocked playback or returned an unsupported stream.'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
+                    {isNativeAndroid && !hasDrmLock && (
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchPlayerEngine('native')}
+                        className="h-9 px-3.5 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        <Tv className="w-3.5 h-3.5" />
+                        Play in Native ExoPlayer
+                      </button>
+                    )}
+                    {externalIntentUrl && (isAndroidEnv || isUnsupportedFormatError) && (
+                      <a
+                        href={externalIntentUrl}
+                        className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition ${
+                          !isNativeAndroid
+                            ? 'bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white'
+                            : 'bg-white/[0.08] hover:bg-white/[0.15] text-white'
+                        }`}
+                      >
+                        <span>Open in External App (VLC / MX)</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={handleManualRetry}
-                      className="h-9 px-3.5 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                      className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       Retry
@@ -1308,8 +1587,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           )}
         </div>
 
-        {/* Control Bar (only when playing/loading an actual stream) */}
-        {!isPageCard && !isExternalPlayer && (
+        {/* Control Bar (only when using in-app Web player) */}
+        {!isPageCard && !isExternalPlayer && !useNativePlayer && (
           <div className={`shrink-0 p-3 sm:p-4 bg-[#090f1d] border-t border-white/[0.08] transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-90'}`}>
           {/* Seek Bar */}
           <div className="space-y-1">
@@ -1332,6 +1611,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           {/* Primary Controls Row */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
             <div className="flex items-center gap-1 sm:gap-2">
+              {seriesContext.prevEpisode && (
+                <button
+                  type="button"
+                  onClick={() => onSelectFromPlaylist(seriesContext.prevEpisode!)}
+                  className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
+                  title={seriesContext.prevEpisode.episodeLabel || 'Previous Episode'}
+                  aria-label="Previous episode"
+                >
+                  <SkipBack className="w-4 h-4" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => skipTime(-10)}
@@ -1361,6 +1652,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               >
                 <RotateCw className="w-4 h-4" />
               </button>
+
+              {seriesContext.nextEpisode && (
+                <button
+                  type="button"
+                  onClick={() => onSelectFromPlaylist(seriesContext.nextEpisode!)}
+                  className="p-2 rounded-lg hover:bg-white/[0.08] text-slate-300 hover:text-white transition cursor-pointer"
+                  title={seriesContext.nextEpisode.episodeLabel || 'Next Episode'}
+                  aria-label="Next episode"
+                >
+                  <SkipForward className="w-4 h-4" />
+                </button>
+              )}
 
               {/* Volume */}
               <div className="flex items-center gap-1 ml-1 sm:ml-2">
@@ -1497,13 +1800,47 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
         )}
 
+        {/* Arranged Series Episodes Quick-Switch Strip */}
+        {seriesContext.isSeries && seriesContext.episodes.length >= 2 && (
+          <div className="shrink-0 bg-[#080d19] px-3 sm:px-4 py-2 border-t border-white/[0.07] space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-slate-300 truncate">
+                {seriesContext.seriesTitle} · Episodes
+              </span>
+              <span className="text-slate-400 tabular-nums shrink-0">
+                {seriesContext.currentIndex >= 0 ? seriesContext.currentIndex + 1 : 1} / {seriesContext.episodes.length}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {seriesContext.episodes.map((ep) => {
+                const isCurrent = ep.id === media.id || ep.streamUrl === media.streamUrl;
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    onClick={() => onSelectFromPlaylist(ep)}
+                    className={`h-7 px-2.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors cursor-pointer ${
+                      isCurrent
+                        ? 'bg-[#1d7bf5] text-white'
+                        : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+                    }`}
+                  >
+                    {ep.episodeLabel || (ep.episodeNumber !== undefined ? `Ep ${ep.episodeNumber}` : ep.title)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Clean Unboxed Metadata Footer */}
         <div className="shrink-0 bg-[#070b14] px-3 sm:px-4 py-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="text-slate-200 font-medium">{media.artistOrCreator || media.sourceName || 'Verified Stream'}</span>
             {media.views && <span>· {media.views}</span>}
             <span>· {(activeCandidate?.format || media.format).toUpperCase()}</span>
-            {useShakaEngine && <span>· Shaka EME</span>}
+            {useNativePlayer && <span>· Native ExoPlayer</span>}
+            {!useNativePlayer && useShakaEngine && <span>· Shaka EME</span>}
             {drmBadgeText && <span>· {drmBadgeText}</span>}
             {useProxy && <span>· Proxied</span>}
             {activeQualityOption && <span>· {activeQualityOption.shortLabel}</span>}
@@ -1693,25 +2030,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Up Next Queue Drawer */}
+        {/* Up Next / Series Episodes Drawer */}
         {showQueue && (
           <div className="absolute right-0 top-[53px] sm:top-[57px] bottom-0 w-full sm:w-80 bg-[#090f1d] border-l border-white/10 z-40 flex flex-col shadow-2xl">
             <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
-              <h4 className="font-display font-bold text-sm text-white flex items-center gap-2">
-                <span>Up Next</span>
-                <span className="text-xs text-slate-400 font-normal tabular-nums">{playlist.length}</span>
+              <h4 className="font-display font-bold text-sm text-white flex items-center gap-2 min-w-0">
+                <span className="truncate">
+                  {seriesContext.isSeries ? `${seriesContext.seriesTitle} · Episodes` : 'Up Next'}
+                </span>
+                <span className="text-xs text-slate-400 font-normal tabular-nums shrink-0">
+                  {(seriesContext.isSeries ? seriesContext.episodes : playlist).length}
+                </span>
               </h4>
               <button
                 type="button"
                 onClick={() => setShowQueue(false)}
                 aria-label="Close queue drawer"
-                className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+                className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
-              {playlist.map((item) => {
+              {(seriesContext.isSeries ? seriesContext.episodes : playlist).map((item) => {
                 const thumb = getSafeMediaUrl(item.thumbnail);
                 return (
                   <button
@@ -1739,7 +2080,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       </div>
                     )}
                     <div className="min-w-0">
-                      <p className="text-xs font-semibold text-white truncate">{item.title}</p>
+                      <p className="text-xs font-semibold text-white truncate">
+                        {item.episodeLabel ? `${item.episodeLabel} · ${item.title}` : item.title}
+                      </p>
                       <p className="text-[11px] text-slate-400 truncate tabular-nums">
                         {item.durationFormatted} · {item.siteCategory || item.category}
                       </p>

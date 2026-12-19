@@ -18,6 +18,7 @@
     "@capacitor/android": "7.6.11",
     "@capacitor/cli": "7.6.11",
     "@capacitor/core": "7.6.11",
+    "@capgo/capacitor-video-player": "7.2.8",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

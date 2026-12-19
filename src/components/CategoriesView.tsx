@@ -4,6 +4,8 @@ import { CategoryShelf, MediaItem, SavedWebsiteSource, SourceShelfGroup } from '
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from '../utils/safeUrl.ts';
 import { buildImageProxyUrl, canUseImageProxy } from '../utils/apiClient.ts';
 import { VideoPreviewSurface } from './VideoPreviewSurface.tsx';
+import { SeriesOrganizerSection } from './SeriesOrganizerSection.tsx';
+import { groupSeriesAndEpisodes } from '../utils/episodeOrganizer.ts';
 
 interface CategoriesViewProps {
   savedSources?: SavedWebsiteSource[];
@@ -119,6 +121,7 @@ const GridVideoCard: React.FC<{
     ? (hasPreviewVideo ? 'Preview Title' : 'Video Title')
     : item.format.toUpperCase();
   const metaParts = [
+    item.episodeLabel || '',
     typeLabel,
     item.resolution && item.resolution !== 'HD' ? item.resolution : '',
     !isExternal ? (linkAttached ? (hasPreviewVideo ? 'Play & Preview' : 'Play Link Ready') : 'Find Play Link') : '',
@@ -243,6 +246,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   if (activeShelf) {
     const activeGroup = sourceGroups.find((g) => g.sourceId === activeShelf.sourceId);
     const siblingShelves = activeGroup ? activeGroup.shelves : shelves;
+    const { seriesGroups, standaloneItems } = groupSeriesAndEpisodes(activeShelf.items);
 
     return (
       <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6">
@@ -275,6 +279,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 tabular-nums">
               {activeShelf.items.length} video{activeShelf.items.length === 1 ? '' : 's'}
+              {seriesGroups.length > 0 ? ` · ${seriesGroups.length} series` : ''}
               {activeShelf.sourceName ? ` · ${activeShelf.sourceName}` : ''}
             </p>
           </div>
@@ -313,23 +318,45 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
-          {activeShelf.items.map((item) => {
-            const previewKey = `cat-grid::${activeShelf.key}::${item.id}`;
-            return (
-              <GridVideoCard
-                key={previewKey}
-                previewKey={previewKey}
-                item={item}
-                inWatchlist={watchlistIds.has(item.id)}
-                isPreviewActive={activePreviewId === previewKey}
-                onActivatePreview={onActivatePreview}
-                onPlay={onPlay}
-                onToggleWatchlist={onToggleWatchlist}
-              />
-            );
-          })}
-        </div>
+        {seriesGroups.length > 0 && (
+          <SeriesOrganizerSection
+            title="Arranged Series & Episodes"
+            groups={seriesGroups}
+            onPlay={onPlay}
+            watchlistIds={watchlistIds}
+            onToggleWatchlist={onToggleWatchlist}
+            activePreviewId={activePreviewId}
+            onActivatePreview={onActivatePreview}
+            compact
+          />
+        )}
+
+        {standaloneItems.length > 0 && (
+          <div className="space-y-4">
+            {seriesGroups.length > 0 && (
+              <h2 className="font-display text-base sm:text-lg font-bold text-white">
+                More Videos
+              </h2>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
+              {standaloneItems.map((item) => {
+                const previewKey = `cat-grid::${activeShelf.key}::${item.id}`;
+                return (
+                  <GridVideoCard
+                    key={previewKey}
+                    previewKey={previewKey}
+                    item={item}
+                    inWatchlist={watchlistIds.has(item.id)}
+                    isPreviewActive={activePreviewId === previewKey}
+                    onActivatePreview={onActivatePreview}
+                    onPlay={onPlay}
+                    onToggleWatchlist={onToggleWatchlist}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     );
   }

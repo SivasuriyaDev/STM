@@ -768,7 +768,7 @@ export async function nativeResolveMediaItem(
       }).filter(
         (i) =>
           i.mediaType === 'video' &&
-          ['mp4', 'hls', 'dash', 'webm', 'm4v', 'mov', 'ogv', 'mkv'].includes(i.format.toLowerCase())
+          ['mp4', 'hls', 'dash', 'webm', 'm4v', 'mov', 'ogv', 'mkv', 'avi', 'flv', 'ts'].includes(i.format.toLowerCase())
       );
       if (fallbackItems.length > 0) {
         items = fallbackItems;

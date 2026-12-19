@@ -8,12 +8,19 @@ import { CategoriesView } from './components/CategoriesView.tsx';
 import { PlaylistsView } from './components/PlaylistsView.tsx';
 import { SourcesDrawerModal, SyncProgressState } from './components/SourcesDrawerModal.tsx';
 import { VideoPlayerModal } from './components/VideoPlayerModal.tsx';
+import { SeriesOrganizerSection } from './components/SeriesOrganizerSection.tsx';
 import { ServerSettingsModal } from './components/ServerSettingsModal.tsx';
 import { AppLockScreen } from './components/AppLockScreen.tsx';
 import { AppLockSettingsModal } from './components/AppLockSettingsModal.tsx';
 import { VpnManagerModal } from './components/VpnManagerModal.tsx';
 import emptyHeroBackdrop from './assets/images/cinema_empty_hero_1797630884142.jpg';
 import { isSafeHttpUrl, getSafeMediaUrl, isDirectVideoPreviewUrl } from './utils/safeUrl.ts';
+import { isNativeAndroidApp } from './utils/apiClient.ts';
+import {
+  ensureItemEpisodeMetadata,
+  groupSeriesAndEpisodes,
+  sortEpisodesNaturally,
+} from './utils/episodeOrganizer.ts';
 import {
   APP_LOCK_STORAGE_KEY,
   AppLockConfig,
@@ -84,6 +91,7 @@ function sanitizeStoredMediaItems(raw: unknown): MediaItem[] {
         drm: sanitizeDrmConfig(item.drm ? { ...item.drm, headers: undefined } : undefined),
         tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === 'string') : [],
       }))
+      .map(ensureItemEpisodeMetadata)
   );
 }
 
@@ -415,7 +423,7 @@ export default function App() {
               const res = await resolveItemRequest(
                 {
                   url: detailUrl,
-                  mp4Only: true,
+                  mp4Only: !isNativeAndroidApp(),
                   userAgent: routing.userAgent,
                   dohProvider: routing.dohProvider,
                   proxyUrl: routing.proxyUrl,
@@ -496,7 +504,7 @@ export default function App() {
           {
             url: source.url,
             deepCrawl: true,
-            mp4Only: true,
+            mp4Only: !isNativeAndroidApp(),
             includeCatalog: true,
             maxPagesInBatch: 6,
             userAgent: routing.userAgent,
@@ -555,7 +563,7 @@ export default function App() {
               {
                 url: hub.url,
                 deepCrawl: false,
-                mp4Only: true,
+                mp4Only: !isNativeAndroidApp(),
                 includeCatalog: true,
                 maxPagesInBatch: 1,
                 userAgent: routing.userAgent,
@@ -627,7 +635,7 @@ export default function App() {
                 url: cat.url,
                 deepCrawl: true,
                 categoryPagesOnly: true,
-                mp4Only: true,
+                mp4Only: !isNativeAndroidApp(),
                 includeCatalog: true,
                 maxPagesInBatch: 3,
                 userAgent: catRouting.userAgent,
@@ -845,7 +853,7 @@ export default function App() {
     const routing = getEffectiveRoutingParams(vpnConfigRef.current);
     const data = await resolveItemRequest({
       url: detailUrl,
-      mp4Only: true,
+      mp4Only: !isNativeAndroidApp(),
       userAgent: routing.userAgent,
       dohProvider: routing.dohProvider,
       proxyUrl: routing.proxyUrl,
@@ -951,6 +959,18 @@ export default function App() {
       );
     });
   }, [mediaList, activeSourceFilter, searchQuery]);
+
+  const searchOrderedVideos = useMemo(() => {
+    if (!searchQuery.trim()) return activeVideos;
+    return activeVideos.some((v) => v.episodeNumber !== undefined)
+      ? sortEpisodesNaturally(activeVideos)
+      : activeVideos;
+  }, [activeVideos, searchQuery]);
+
+  const { seriesGroups: seriesLibraryGroups } = useMemo(
+    () => groupSeriesAndEpisodes(activeVideos),
+    [activeVideos]
+  );
 
   const categoryShelves = useMemo(
     () => buildCategoryShelves(siteCategories, mediaList, activeSourceFilter, searchQuery),
@@ -1087,11 +1107,11 @@ export default function App() {
                     Clear Search
                   </button>
                 </div>
-                {activeVideos.length === 0 ? (
+                {searchOrderedVideos.length === 0 ? (
                   <p className="text-sm text-slate-400 py-10">No videos match your search.</p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
-                    {activeVideos.map((item) => {
+                    {searchOrderedVideos.map((item) => {
                       const previewKey = `search::${item.id}`;
                       const safeUrl = getSafeMediaUrl(item.streamUrl);
                       const isExternal = item.playMode === 'external' || item.sourceKind === 'online-player';
@@ -1117,6 +1137,7 @@ export default function App() {
                             </h3>
                             <p className="text-xs text-slate-400 truncate tabular-nums">
                               {[
+                                item.episodeLabel || '',
                                 item.siteCategory || item.category,
                                 typeLabel,
                                 !isExternal ? (linkAttached ? (hasPreview ? 'Play & Preview' : 'Play Link Ready') : 'Find Play Link') : '',
@@ -1326,6 +1347,18 @@ export default function App() {
                   onActivatePreview={setActivePreviewId}
                 />
 
+                {/* Naturally Ordered Multi-Episode Series Rows */}
+                {seriesLibraryGroups.length > 0 && (
+                  <SeriesOrganizerSection
+                    groups={seriesLibraryGroups}
+                    onPlay={handlePlayMedia}
+                    watchlistIds={watchlistIds}
+                    onToggleWatchlist={handleToggleWatchlist}
+                    activePreviewId={activePreviewId}
+                    onActivatePreview={setActivePreviewId}
+                  />
+                )}
+
                 {/* Strictly Separated Website Sections — Each Saved Website Keeps Its Own Category Rows */}
                 {sourceGroups.map((group, groupIdx) => (
                   <section
@@ -1335,7 +1368,7 @@ export default function App() {
                   >
                     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 pb-1 flex flex-wrap items-baseline justify-between gap-2">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="w-1 h-5 rounded-full bg-[#1d7bf5] shrink-0" aria-hidden="true" />
+                        <Globe className="w-4 h-4 text-[#6db5ff] shrink-0" aria-hidden="true" />
                         <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
                           {group.sourceName}
                         </h2>

@@ -47,7 +47,9 @@ const VideoPosterCard: React.FC<{
     : isCatalog
     ? (hasPreviewVideo ? 'Preview Title' : 'Video Title')
     : item.format.toUpperCase();
-  const metaParts: string[] = [typeLabel];
+  const metaParts: string[] = [];
+  if (item.episodeLabel) metaParts.push(item.episodeLabel);
+  metaParts.push(typeLabel);
   const drmLabel = getDrmBadgeLabel(item.drm);
   if (drmLabel) metaParts.push(drmLabel);
   if (item.resolution && item.resolution !== 'HD') metaParts.push(item.resolution);

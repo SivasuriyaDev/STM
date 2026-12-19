@@ -27,6 +27,7 @@ import {
   getEffectiveRoutingParams,
 } from './utils/vpnConfig.ts';
 import { PREFERRED_QUALITY_STORAGE_KEY } from './utils/playerOptions.ts';
+import { sanitizeDrmConfig } from './utils/drmSupport.ts';
 import { runScraperRequest, resolveItemRequest } from './services/scraperApi.ts';
 import {
   MAX_SAVED_SOURCES,
@@ -35,12 +36,16 @@ import {
   createSavedSource,
   filterVideoOnlyItems,
   dedupeVideoItems,
+  mergeStage3PlayLink,
+  planCatalogItemsToResolve,
+  computeLibraryStats,
   mergeDiscoveredCategories,
   planCategoryUrlsToAutoLoad,
   buildCategoryShelves,
   groupShelvesBySource,
 } from './utils/sourceManager.ts';
 import {
+  DrmConfig,
   MediaItem,
   SavedWebsiteSource,
   SiteCategory,
@@ -76,6 +81,7 @@ function sanitizeStoredMediaItems(raw: unknown): MediaItem[] {
           : item.siteCategory
           ? [item.siteCategory]
           : undefined,
+        drm: sanitizeDrmConfig(item.drm ? { ...item.drm, headers: undefined } : undefined),
         tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === 'string') : [],
       }))
   );
@@ -182,6 +188,7 @@ export default function App() {
   const [selectedCategoryKey, setSelectedCategoryKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeMediaForPlayer, setActiveMediaForPlayer] = useState<MediaItem | null>(null);
+  const [isResolvingPlayer, setIsResolvingPlayer] = useState<boolean>(false);
   const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
   const [isSourcesOpen, setIsSourcesOpen] = useState<boolean>(false);
   const [isServerModalOpen, setIsServerModalOpen] = useState<boolean>(false);
@@ -191,7 +198,12 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const stopFlagRef = useRef<boolean>(false);
+  const playRequestSeqRef = useRef<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
+  const mediaListRef = useRef<MediaItem[]>(mediaList);
+  useEffect(() => {
+    mediaListRef.current = mediaList;
+  }, [mediaList]);
 
   const persistAppLockConfig = useCallback((next: AppLockConfig | null) => {
     setAppLockConfig(next);
@@ -357,174 +369,425 @@ export default function App() {
     abortRef.current?.abort();
   }, []);
 
-  /**
-   * Automatically crawls a saved website's homepage, discovers ALL categories,
-   * and then automatically loads every discovered category page into OTT rows.
-   */
-  const syncSingleSource = useCallback(async (source: SavedWebsiteSource) => {
-    stopFlagRef.current = false;
-    abortRef.current = new AbortController();
-    const signal = abortRef.current.signal;
+  const runStage3AttachLinks = useCallback(
+    async (
+      source: SavedWebsiteSource,
+      initialSourceLibrary: MediaItem[],
+      discoveredCatCount: number,
+      pagesCrawledCount: number,
+      signal: AbortSignal
+    ): Promise<MediaItem[]> => {
+      let currentLibrary = initialSourceLibrary;
+      const toResolve = planCatalogItemsToResolve(currentLibrary, source.id, 30);
+      if (toResolve.length === 0) return currentLibrary;
 
-    setSavedSources((prev) =>
-      prev.map((s) => (s.id === source.id ? { ...s, status: 'syncing', errorMessage: undefined } : s))
-    );
+      let attachedCount = 0;
+      const totalLinks = toResolve.length;
+      const BATCH_SIZE = 2;
 
-    let sourceVideosCount = 0;
-    let discoveredCats: SiteCategory[] = [];
-    let visitedUrls: string[] = [source.url];
-
-    setSyncProgress({
-      sourceId: source.id,
-      sourceName: source.name,
-      stage: 'Scanning homepage & discovering categories',
-      loadedCategories: 0,
-      totalCategories: 0,
-      videosFound: 0,
-    });
-
-    try {
-      const routing = getEffectiveRoutingParams(vpnConfigRef.current);
-      // Step 1: Initial homepage crawl (video-only + catalog titles + all website categories)
-      const data = await runScraperRequest(
-        {
-          url: source.url,
-          deepCrawl: true,
-          mp4Only: true,
-          includeCatalog: true,
-          maxPagesInBatch: 6,
-          userAgent: routing.userAgent,
-          dohProvider: routing.dohProvider,
-          proxyUrl: routing.proxyUrl,
-        },
-        signal
-      );
-
-      const initialItems = filterVideoOnlyItems(
-        (Array.isArray(data.items) ? data.items : []).map((i: MediaItem) => ({
-          ...i,
-          sourceId: source.id,
-          sourceName: source.name,
-        }))
-      );
-      sourceVideosCount += initialItems.length;
-
-      if (Array.isArray(data.visitedUrls)) {
-        visitedUrls = Array.from(new Set([...visitedUrls, ...data.visitedUrls]));
-      }
-
-      const rawCats: SiteCategory[] = Array.isArray(data.siteCategories)
-        ? data.siteCategories.map((c: SiteCategory) => ({
-            ...c,
-            id: `${source.id}-${c.slug}`,
-            sourceId: source.id,
-            sourceName: source.name,
-          }))
-        : [];
-      discoveredCats = rawCats;
-
-      // Immediately push initial items and discovered categories so OTT rows render right away
-      if (initialItems.length > 0) {
-        setMediaList((prev) => dedupeVideoItems(prev, initialItems));
-      }
-      if (discoveredCats.length > 0) {
-        setSiteCategories((prev) => mergeDiscoveredCategories(prev, discoveredCats));
-      }
-
-      // Step 2: Automatically load EVERY discovered playlist/category URL (prioritizing exact URL categories)
-      const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, 18);
-
-      for (let i = 0; i < catsToLoad.length; i++) {
-        if (stopFlagRef.current) break;
-        const cat = catsToLoad[i];
+      for (let i = 0; i < totalLinks; i += BATCH_SIZE) {
+        if (stopFlagRef.current || signal.aborted) break;
+        const batch = toResolve.slice(i, i + BATCH_SIZE);
+        const statsNow = computeLibraryStats(currentLibrary);
 
         setSyncProgress({
           sourceId: source.id,
           sourceName: source.name,
-          stage: `Loading category ${i + 1}/${catsToLoad.length}: ${cat.name}`,
-          loadedCategories: i,
-          totalCategories: catsToLoad.length,
-          videosFound: sourceVideosCount,
+          step: 3,
+          stage: `3/3 Attaching video play link ${i + 1}/${totalLinks}: ${batch[0].title}`,
+          pagesCrawled: pagesCrawledCount,
+          categoriesFound: discoveredCatCount,
+          loadedCategories: discoveredCatCount,
+          totalCategories: discoveredCatCount,
+          videosFound: statsNow.totalTitles,
+          thumbnailsFound: statsNow.withThumbnails,
+          previewsFound: statsNow.withPreviews,
+          linksAttached: attachedCount,
+          linksTotal: totalLinks,
         });
 
-        try {
-          const catRouting = getEffectiveRoutingParams(vpnConfigRef.current);
-          const catData = await runScraperRequest(
-            {
-              url: cat.url,
-              deepCrawl: false,
-              mp4Only: true,
-              includeCatalog: true,
-              maxPagesInBatch: 2,
-              userAgent: catRouting.userAgent,
-              dohProvider: catRouting.dohProvider,
-              proxyUrl: catRouting.proxyUrl,
-            },
-            signal
-          );
-          if (!catData?.success) continue;
+        const routing = getEffectiveRoutingParams(vpnConfigRef.current);
+        const resolvedBatch = await Promise.all(
+          batch.map(async (catalogItem) => {
+            const detailUrl = catalogItem.detailPageUrl || catalogItem.streamUrl;
+            if (!detailUrl) return { catalogItem, best: null as MediaItem | null, items: [] as MediaItem[] };
+            try {
+              const res = await resolveItemRequest(
+                {
+                  url: detailUrl,
+                  mp4Only: true,
+                  userAgent: routing.userAgent,
+                  dohProvider: routing.dohProvider,
+                  proxyUrl: routing.proxyUrl,
+                },
+                signal
+              );
+              return {
+                catalogItem,
+                best: res?.success ? (res.bestItem as MediaItem | null) : null,
+                items: Array.isArray(res?.items) ? (res.items as MediaItem[]) : [],
+              };
+            } catch (err) {
+              if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+                throw err;
+              }
+              return { catalogItem, best: null as MediaItem | null, items: [] as MediaItem[] };
+            }
+          })
+        );
 
-          const catItems = filterVideoOnlyItems(
-            (Array.isArray(catData.items) ? catData.items : []).map((item: MediaItem) => ({
-              ...item,
-              siteCategory: item.siteCategory || cat.name,
-              siteCategoryUrl: item.siteCategoryUrl || cat.url,
-              sourceId: source.id,
-              sourceName: source.name,
-            }))
-          );
-
-          if (catItems.length > 0) {
-            sourceVideosCount += catItems.length;
-            setMediaList((prev) => dedupeVideoItems(prev, catItems));
+        for (const entry of resolvedBatch) {
+          if (!entry.best) continue;
+          const merged = mergeStage3PlayLink(currentLibrary, entry.catalogItem, entry.best, entry.items);
+          if (merged.attached) {
+            attachedCount++;
+            currentLibrary = merged.updated;
+            setMediaList((prev) => mergeStage3PlayLink(prev, entry.catalogItem, entry.best, entry.items).updated);
           }
-          // Update category count live
-          setSiteCategories((prev) =>
-            prev.map((c) =>
-              c.sourceId === source.id && c.slug === cat.slug
-                ? { ...c, itemCount: Math.max(c.itemCount, catItems.length) }
-                : c
-            )
-          );
-        } catch (err) {
-          if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
-            break;
-          }
-          // Continue loading remaining categories even if one fails
         }
       }
 
+      return currentLibrary;
+    },
+    []
+  );
+
+  /**
+   * 3-Stage Website Sync Pipeline:
+   * 1) Find ALL categories & playlists of the website first
+   * 2) Collect all titles, thumbnails, and preview clips inside every category into the library
+   * 3) Find & attach playable video links back onto the library entries in-place
+   */
+  const syncSingleSource = useCallback(
+    async (source: SavedWebsiteSource) => {
+      stopFlagRef.current = false;
+      abortRef.current = new AbortController();
+      const signal = abortRef.current.signal;
+
       setSavedSources((prev) =>
-        prev.map((s) =>
-          s.id === source.id
-            ? {
-                ...s,
-                status: 'ready',
-                lastSyncedAt: new Date().toISOString(),
-                categoryCount: discoveredCats.length,
-                videoCount: sourceVideosCount,
-                errorMessage: undefined,
-              }
-            : s
-        )
+        prev.map((s) => (s.id === source.id ? { ...s, status: 'syncing', errorMessage: undefined } : s))
       );
-    } catch (err) {
-      if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
-        setSavedSources((prev) =>
-          prev.map((s) => (s.id === source.id ? { ...s, status: 'ready', categoryCount: discoveredCats.length, videoCount: sourceVideosCount } : s))
+
+      let sourceLibrary = mediaListRef.current.filter((m) => m.sourceId === source.id);
+      let discoveredCats: SiteCategory[] = [];
+      let visitedUrls: string[] = [source.url];
+      let pagesCrawledCount = 0;
+
+      setSyncProgress({
+        sourceId: source.id,
+        sourceName: source.name,
+        step: 1,
+        stage: '1/3 Finding categories & playlists',
+        pagesCrawled: 0,
+        categoriesFound: 0,
+        loadedCategories: 0,
+        totalCategories: 0,
+        videosFound: sourceLibrary.length,
+        thumbnailsFound: computeLibraryStats(sourceLibrary).withThumbnails,
+        previewsFound: computeLibraryStats(sourceLibrary).withPreviews,
+        linksAttached: 0,
+        linksTotal: 0,
+      });
+
+      try {
+        const routing = getEffectiveRoutingParams(vpnConfigRef.current);
+        // STAGE 1: Discover ALL categories on the website first
+        const data = await runScraperRequest(
+          {
+            url: source.url,
+            deepCrawl: true,
+            mp4Only: true,
+            includeCatalog: true,
+            maxPagesInBatch: 6,
+            userAgent: routing.userAgent,
+            dohProvider: routing.dohProvider,
+            proxyUrl: routing.proxyUrl,
+          },
+          signal
         );
-      } else {
-        const message = err instanceof Error ? err.message : 'Unable to sync website.';
-        setEmptyFormError(message);
-        setSavedSources((prev) =>
-          prev.map((s) => (s.id === source.id ? { ...s, status: 'error', errorMessage: message } : s))
+
+        const initialItems = filterVideoOnlyItems(
+          (Array.isArray(data.items) ? data.items : []).map((i: MediaItem) => ({
+            ...i,
+            playLinkAttached: i.sourceKind !== 'catalog',
+            sourceId: source.id,
+            sourceName: source.name,
+          }))
         );
+
+        if (initialItems.length > 0) {
+          sourceLibrary = dedupeVideoItems(sourceLibrary, initialItems);
+          setMediaList((prev) => dedupeVideoItems(prev, initialItems));
+        }
+
+        pagesCrawledCount += Array.isArray(data.pagesCrawled)
+          ? data.pagesCrawled.length
+          : typeof data.pagesCrawledCount === 'number'
+          ? data.pagesCrawledCount
+          : Math.max(1, Array.isArray(data.visitedUrls) ? data.visitedUrls.length : 1);
+
+        if (Array.isArray(data.visitedUrls)) {
+          visitedUrls = Array.from(new Set([...visitedUrls, ...data.visitedUrls]));
+        }
+
+        const mapCats = (raw: SiteCategory[] | undefined): SiteCategory[] =>
+          Array.isArray(raw)
+            ? raw.map((c) => ({
+                ...c,
+                id: `${source.id}-${c.slug}`,
+                sourceId: source.id,
+                sourceName: source.name,
+              }))
+            : [];
+
+        discoveredCats = mergeDiscoveredCategories([], mapCats(data.siteCategories));
+
+        // Follow up to 2 category/playlist hub index pages if found to ensure complete category list
+        const hubRe = /\/(?:categories|playlists|genres|channels|collections|browse|topics)(?:\/|$)/i;
+        const hubCandidates = discoveredCats
+          .filter((c) => c.url && hubRe.test(c.url) && !visitedUrls.includes(c.url))
+          .slice(0, 2);
+
+        for (const hub of hubCandidates) {
+          if (stopFlagRef.current) break;
+          try {
+            const hubData = await runScraperRequest(
+              {
+                url: hub.url,
+                deepCrawl: false,
+                mp4Only: true,
+                includeCatalog: true,
+                maxPagesInBatch: 1,
+                userAgent: routing.userAgent,
+                dohProvider: routing.dohProvider,
+                proxyUrl: routing.proxyUrl,
+              },
+              signal
+            );
+            pagesCrawledCount += Array.isArray(hubData.pagesCrawled)
+              ? hubData.pagesCrawled.length
+              : typeof hubData.pagesCrawledCount === 'number'
+              ? hubData.pagesCrawledCount
+              : 1;
+            visitedUrls = Array.from(new Set([...visitedUrls, hub.url, ...(hubData.visitedUrls || [])]));
+            if (Array.isArray(hubData.siteCategories)) {
+              discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(hubData.siteCategories));
+            }
+            const hubItems = filterVideoOnlyItems(
+              (Array.isArray(hubData.items) ? hubData.items : []).map((i: MediaItem) => ({
+                ...i,
+                playLinkAttached: i.sourceKind !== 'catalog',
+                sourceId: source.id,
+                sourceName: source.name,
+              }))
+            );
+            if (hubItems.length > 0) {
+              sourceLibrary = dedupeVideoItems(sourceLibrary, hubItems);
+              setMediaList((prev) => dedupeVideoItems(prev, hubItems));
+            }
+          } catch (err) {
+            if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+              throw err;
+            }
+          }
+        }
+
+        if (discoveredCats.length > 0) {
+          setSiteCategories((prev) => mergeDiscoveredCategories(prev, discoveredCats));
+        }
+
+        // STAGE 2: Scan pages & collect video titles, thumbnails, and video previews inside each category
+        const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, 24);
+
+        for (let i = 0; i < catsToLoad.length; i++) {
+          if (stopFlagRef.current) break;
+          const cat = catsToLoad[i];
+          const libStats = computeLibraryStats(sourceLibrary);
+
+          setSyncProgress({
+            sourceId: source.id,
+            sourceName: source.name,
+            step: 2,
+            stage: `2/3 Scanning pages & video titles (${i + 1}/${catsToLoad.length}): ${cat.name}`,
+            pagesCrawled: pagesCrawledCount,
+            categoriesFound: discoveredCats.length,
+            loadedCategories: i,
+            totalCategories: catsToLoad.length,
+            videosFound: libStats.totalTitles,
+            thumbnailsFound: libStats.withThumbnails,
+            previewsFound: libStats.withPreviews,
+            linksAttached: libStats.playLinksAttached,
+            linksTotal: 0,
+          });
+
+          try {
+            const catRouting = getEffectiveRoutingParams(vpnConfigRef.current);
+            const catData = await runScraperRequest(
+              {
+                url: cat.url,
+                deepCrawl: true,
+                categoryPagesOnly: true,
+                mp4Only: true,
+                includeCatalog: true,
+                maxPagesInBatch: 3,
+                userAgent: catRouting.userAgent,
+                dohProvider: catRouting.dohProvider,
+                proxyUrl: catRouting.proxyUrl,
+              },
+              signal
+            );
+            if (!catData?.success) continue;
+
+            pagesCrawledCount += Array.isArray(catData.pagesCrawled)
+              ? catData.pagesCrawled.length
+              : typeof catData.pagesCrawledCount === 'number'
+              ? catData.pagesCrawledCount
+              : 1;
+
+            if (Array.isArray(catData.siteCategories)) {
+              discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(catData.siteCategories));
+            }
+
+            const catItems = filterVideoOnlyItems(
+              (Array.isArray(catData.items) ? catData.items : []).map((item: MediaItem) => ({
+                ...item,
+                playLinkAttached: item.sourceKind !== 'catalog',
+                siteCategory: item.siteCategory || cat.name,
+                siteCategoryUrl: item.siteCategoryUrl || cat.url,
+                sourceId: source.id,
+                sourceName: source.name,
+              }))
+            );
+
+            if (catItems.length > 0) {
+              sourceLibrary = dedupeVideoItems(sourceLibrary, catItems);
+              setMediaList((prev) => dedupeVideoItems(prev, catItems));
+            }
+
+            setSiteCategories((prev) =>
+              mergeDiscoveredCategories(prev, discoveredCats).map((c) =>
+                c.sourceId === source.id && c.slug === cat.slug
+                  ? { ...c, itemCount: Math.max(c.itemCount, catItems.length) }
+                  : c
+              )
+            );
+          } catch (err) {
+            if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+              break;
+            }
+          }
+        }
+
+        // STAGE 3: Find & attach playable video links onto the collected library items
+        if (!stopFlagRef.current) {
+          sourceLibrary = await runStage3AttachLinks(source, sourceLibrary, discoveredCats.length, pagesCrawledCount, signal);
+        }
+
+        const finalStats = computeLibraryStats(sourceLibrary);
+        setSavedSources((prev) =>
+          prev.map((s) =>
+            s.id === source.id
+              ? {
+                  ...s,
+                  status: 'ready',
+                  lastSyncedAt: new Date().toISOString(),
+                  pagesScanned: pagesCrawledCount,
+                  categoryCount: discoveredCats.length,
+                  videoCount: finalStats.totalTitles,
+                  thumbnailCount: finalStats.withThumbnails,
+                  previewCount: finalStats.withPreviews,
+                  attachedLinkCount: finalStats.playLinksAttached,
+                  errorMessage: undefined,
+                }
+              : s
+          )
+        );
+      } catch (err) {
+        const partialStats = computeLibraryStats(sourceLibrary);
+        if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+          setSavedSources((prev) =>
+            prev.map((s) =>
+              s.id === source.id
+                ? {
+                    ...s,
+                    status: 'ready',
+                    pagesScanned: pagesCrawledCount,
+                    categoryCount: discoveredCats.length,
+                    videoCount: partialStats.totalTitles,
+                    thumbnailCount: partialStats.withThumbnails,
+                    previewCount: partialStats.withPreviews,
+                    attachedLinkCount: partialStats.playLinksAttached,
+                  }
+                : s
+            )
+          );
+        } else {
+          const message = err instanceof Error ? err.message : 'Unable to sync website.';
+          setEmptyFormError(message);
+          setSavedSources((prev) =>
+            prev.map((s) => (s.id === source.id ? { ...s, status: 'error', errorMessage: message } : s))
+          );
+        }
+      } finally {
+        setSyncProgress(null);
+        abortRef.current = null;
       }
-    } finally {
-      setSyncProgress(null);
-      abortRef.current = null;
-    }
-  }, []);
+    },
+    [runStage3AttachLinks]
+  );
+
+  const handleAttachLinksForSource = useCallback(
+    async (source: SavedWebsiteSource) => {
+      stopFlagRef.current = false;
+      abortRef.current = new AbortController();
+      const signal = abortRef.current.signal;
+      let sourceLibrary = mediaListRef.current.filter((m) => m.sourceId === source.id);
+
+      setSavedSources((prev) =>
+        prev.map((s) => (s.id === source.id ? { ...s, status: 'syncing', errorMessage: undefined } : s))
+      );
+
+      try {
+        sourceLibrary = await runStage3AttachLinks(
+          source,
+          sourceLibrary,
+          source.categoryCount,
+          source.pagesScanned ?? 0,
+          signal
+        );
+        const finalStats = computeLibraryStats(sourceLibrary);
+        setSavedSources((prev) =>
+          prev.map((s) =>
+            s.id === source.id
+              ? {
+                  ...s,
+                  status: 'ready',
+                  lastSyncedAt: new Date().toISOString(),
+                  videoCount: finalStats.totalTitles,
+                  thumbnailCount: finalStats.withThumbnails,
+                  previewCount: finalStats.withPreviews,
+                  attachedLinkCount: finalStats.playLinksAttached,
+                }
+              : s
+          )
+        );
+      } catch (err) {
+        if (!(stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError'))) {
+          setSavedSources((prev) =>
+            prev.map((s) => (s.id === source.id ? { ...s, status: 'ready' } : s))
+          );
+        } else {
+          setSavedSources((prev) =>
+            prev.map((s) => (s.id === source.id ? { ...s, status: 'ready' } : s))
+          );
+        }
+      } finally {
+        setSyncProgress(null);
+        abortRef.current = null;
+      }
+    },
+    [runStage3AttachLinks]
+  );
 
   const handleAddAndSyncSource = useCallback(
     async (url: string, hostname: string, customName?: string) => {
@@ -575,54 +838,101 @@ export default function App() {
     handleAddAndSyncSource(normalized.url, normalized.hostname);
   };
 
-  // Auto-resolve catalog preview items into playable .mp4 or embedded stream URLs on click
-  const handlePlayMedia = useCallback(async (item: MediaItem) => {
-    setActivePreviewId(null);
-    if (item.sourceKind !== 'catalog') {
-      setActiveMediaForPlayer(item);
-      return;
-    }
-    const detailUrl = item.detailPageUrl || item.streamUrl;
-    if (!detailUrl) return;
+  const resolvePlayableMedia = useCallback(async (item: MediaItem): Promise<MediaItem | null> => {
+    const detailUrl = item.detailPageUrl || (item.format === 'page' || item.sourceKind === 'catalog' ? item.streamUrl : item.sourceUrl) || item.streamUrl;
+    if (!detailUrl) return null;
 
-    try {
-      const routing = getEffectiveRoutingParams(vpnConfigRef.current);
-      const data = await resolveItemRequest({
-        url: detailUrl,
-        mp4Only: true,
-        userAgent: routing.userAgent,
-        dohProvider: routing.dohProvider,
-        proxyUrl: routing.proxyUrl,
-      });
-      const best: MediaItem | null = data?.bestItem || null;
-      if (data?.success && best) {
-        const directVariants: MediaItem[] = Array.isArray(data.items)
-          ? data.items.filter(
-              (v: MediaItem) =>
-                v &&
-                v.mediaType === 'video' &&
-                v.playMode !== 'external' &&
-                isSafeHttpUrl(v.streamUrl)
-            )
-          : [];
-        const hydrated: MediaItem = {
-          ...best,
-          title: best.title && best.title.length >= 4 ? best.title : item.title,
-          thumbnail: best.thumbnail || item.thumbnail,
-          description: best.description || item.description,
-          category: best.category || item.category,
-          siteCategory: item.siteCategory || best.siteCategory,
-          sourceId: item.sourceId,
-          sourceName: item.sourceName,
-          qualityVariants: directVariants.length > 0 ? directVariants : undefined,
-        };
-        setMediaList((prev) => dedupeVideoItems(prev, [hydrated]));
-        setActiveMediaForPlayer(hydrated);
+    const routing = getEffectiveRoutingParams(vpnConfigRef.current);
+    const data = await resolveItemRequest({
+      url: detailUrl,
+      mp4Only: true,
+      userAgent: routing.userAgent,
+      dohProvider: routing.dohProvider,
+      proxyUrl: routing.proxyUrl,
+    });
+    const best: MediaItem | null = data?.bestItem || null;
+    if (data?.success && best) {
+      const variants: MediaItem[] = Array.isArray(data.items) ? data.items : [];
+      const merged = mergeStage3PlayLink(mediaListRef.current, item, best, variants);
+      if (merged.attached && merged.attachedItem) {
+        setMediaList((prev) => mergeStage3PlayLink(prev, item, best, variants).updated);
+        return merged.attachedItem;
+      }
+    }
+    return null;
+  }, []);
+
+  // Auto-resolve catalog/page/unverified items into playable MP4, HLS, WebM, or embed stream URLs on click
+  const handlePlayMedia = useCallback(
+    async (item: MediaItem) => {
+      setActivePreviewId(null);
+      const reqId = ++playRequestSeqRef.current;
+
+      const needsResolve =
+        item.sourceKind === 'catalog' ||
+        item.format === 'page' ||
+        item.verificationStatus === 'html-page' ||
+        (item.sourceKind === 'download' &&
+          item.verificationStatus === 'unchecked' &&
+          !/\.(?:mp4|m4v|webm|mov|m3u8|mpd|mp3|m4a)(?:[?#&]|$)/i.test(item.streamUrl));
+
+      if (!needsResolve) {
+        setIsResolvingPlayer(false);
+        setActiveMediaForPlayer(item);
         return;
       }
-    } catch {
-      // Open modal with original item so user sees honest playback status
-    }
+
+      setActiveMediaForPlayer(item);
+      setIsResolvingPlayer(true);
+
+      try {
+        const resolved = await resolvePlayableMedia(item);
+        if (playRequestSeqRef.current !== reqId) return;
+        if (resolved) {
+          setActiveMediaForPlayer(resolved);
+        }
+      } catch {
+        // Keep modal open so user sees honest resolution status + retry/source controls
+      } finally {
+        if (playRequestSeqRef.current === reqId) {
+          setIsResolvingPlayer(false);
+        }
+      }
+    },
+    [resolvePlayableMedia]
+  );
+
+  const handleRefreshMediaPlayLink = useCallback(
+    async (item: MediaItem): Promise<MediaItem | null> => {
+      try {
+        const resolved = await resolvePlayableMedia(item);
+        if (resolved) {
+          setActiveMediaForPlayer(resolved);
+          return resolved;
+        }
+      } catch {
+        // Caller displays actionable error
+      }
+      return null;
+    },
+    [resolvePlayableMedia]
+  );
+
+  const handleUpdateMediaDrm = useCallback((itemId: string, drm?: DrmConfig) => {
+    const cleanForStore = sanitizeDrmConfig(drm ? { ...drm, headers: undefined } : undefined);
+    setMediaList((prev) =>
+      prev.map((m) => (m.id === itemId ? { ...m, drm: cleanForStore } : m))
+    );
+    setActiveMediaForPlayer((prev) =>
+      prev && prev.id === itemId ? { ...prev, drm: sanitizeDrmConfig(drm) } : prev
+    );
+  }, []);
+
+  const handlePlayDirectStream = useCallback((item: MediaItem) => {
+    const cleanForStore = item.drm ? sanitizeDrmConfig({ ...item.drm, headers: undefined }) : undefined;
+    const itemToStore: MediaItem = cleanForStore ? { ...item, drm: cleanForStore } : { ...item, drm: undefined };
+    setMediaList((prev) => dedupeVideoItems(prev, [itemToStore]));
+    setIsResolvingPlayer(false);
     setActiveMediaForPlayer(item);
   }, []);
 
@@ -710,7 +1020,7 @@ export default function App() {
         }}
       />
 
-      {/* Slim Global Auto-Sync Progress Bar */}
+      {/* Slim Global 3-Stage Auto-Sync Progress Bar */}
       {syncProgress && (
         <div className="w-full bg-[#0e1b33] border-b border-[#1d7bf5]/30">
           <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 py-2.5 flex items-center justify-between gap-3">
@@ -719,8 +1029,9 @@ export default function App() {
               <span className="truncate">
                 <strong className="text-white">{syncProgress.sourceName}</strong> — {syncProgress.stage}
               </span>
-              <span className="hidden sm:inline text-slate-400 tabular-nums shrink-0">
-                · {syncProgress.videosFound} videos
+              <span className="hidden md:inline text-slate-400 tabular-nums shrink-0">
+                · {syncProgress.categoriesFound} categories · {syncProgress.pagesCrawled} pages · {syncProgress.videosFound} video titles · {syncProgress.thumbnailsFound} thumbs · {syncProgress.previewsFound} previews
+                {syncProgress.linksTotal > 0 ? ` · ${syncProgress.linksAttached}/${syncProgress.linksTotal} play links` : ''}
               </span>
             </div>
             <button
@@ -732,19 +1043,24 @@ export default function App() {
               Stop
             </button>
           </div>
-          {syncProgress.totalCategories > 0 && (
-            <div className="h-[2px] w-full bg-white/5">
-              <div
-                className="h-full bg-[#1d7bf5] transition-all duration-300"
-                style={{
-                  width: `${Math.min(
-                    100,
-                    Math.round((syncProgress.loadedCategories / syncProgress.totalCategories) * 100)
-                  )}%`,
-                }}
-              />
-            </div>
-          )}
+          <div className="h-[2px] w-full bg-white/5">
+            <div
+              className="h-full bg-[#1d7bf5] transition-all duration-300"
+              style={{
+                width: `${
+                  syncProgress.step === 1
+                    ? 15
+                    : syncProgress.step === 2
+                    ? syncProgress.totalCategories > 0
+                      ? 20 + Math.round((syncProgress.loadedCategories / syncProgress.totalCategories) * 45)
+                      : 35
+                    : syncProgress.linksTotal > 0
+                    ? 65 + Math.round((syncProgress.linksAttached / syncProgress.linksTotal) * 35)
+                    : 90
+                }%`,
+              }}
+            />
+          </div>
         </div>
       )}
 
@@ -781,6 +1097,13 @@ export default function App() {
                       const isExternal = item.playMode === 'external' || item.sourceKind === 'online-player';
                       const inWatchlist = watchlistIds.has(item.id);
                       const hasPreview = Boolean(item.previewVideoUrl);
+                      const isCatalog = item.sourceKind === 'catalog';
+                      const linkAttached = !isCatalog || Boolean(item.playLinkAttached);
+                      const typeLabel = isExternal
+                        ? 'Stream Link'
+                        : isCatalog
+                        ? (hasPreview ? 'Preview Title' : 'Video Title')
+                        : item.format.toUpperCase();
                       const cardContent = (
                         <>
                           <VideoPreviewSurface
@@ -792,8 +1115,15 @@ export default function App() {
                             <h3 className="text-sm font-semibold text-slate-100 group-hover:text-white truncate">
                               {item.title}
                             </h3>
-                            <p className="text-xs text-slate-400 truncate">
-                              {[item.siteCategory || item.category, item.sourceName || ''].filter(Boolean).join(' · ')}
+                            <p className="text-xs text-slate-400 truncate tabular-nums">
+                              {[
+                                item.siteCategory || item.category,
+                                typeLabel,
+                                !isExternal ? (linkAttached ? (hasPreview ? 'Play & Preview' : 'Play Link Ready') : 'Find Play Link') : '',
+                                item.sourceName || '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
                             </p>
                           </div>
                         </>
@@ -1016,7 +1346,18 @@ export default function App() {
                         )}
                       </div>
                       <p className="text-xs text-slate-400 tabular-nums shrink-0">
-                        {group.categoryCount} categor{group.categoryCount === 1 ? 'y' : 'ies'} · {group.videoCount} video{group.videoCount === 1 ? '' : 's'}
+                        {(() => {
+                          const sStats = computeLibraryStats(mediaList, group.sourceId);
+                          const srcObj = savedSources.find((s) => s.id === group.sourceId);
+                          const parts = [
+                            `${group.categoryCount} categor${group.categoryCount === 1 ? 'y' : 'ies'}`,
+                            srcObj?.pagesScanned ? `${srcObj.pagesScanned} page${srcObj.pagesScanned === 1 ? '' : 's'}` : '',
+                            `${group.videoCount} video title${group.videoCount === 1 ? '' : 's'}`,
+                            `${sStats.withPreviews} preview${sStats.withPreviews === 1 ? '' : 's'}`,
+                            `${sStats.playLinksAttached} play link${sStats.playLinksAttached === 1 ? '' : 's'} ready`,
+                          ].filter(Boolean);
+                          return parts.join(' · ');
+                        })()}
                       </p>
                     </div>
 
@@ -1083,9 +1424,16 @@ export default function App() {
       {activeMediaForPlayer && (
         <VideoPlayerModal
           media={activeMediaForPlayer}
-          onClose={() => setActiveMediaForPlayer(null)}
+          onClose={() => {
+            playRequestSeqRef.current++;
+            setIsResolvingPlayer(false);
+            setActiveMediaForPlayer(null);
+          }}
           playlist={activeVideos}
-          onSelectFromPlaylist={(item) => setActiveMediaForPlayer(item)}
+          onSelectFromPlaylist={handlePlayMedia}
+          onRefreshMedia={handleRefreshMediaPlayLink}
+          onUpdateMediaDrm={handleUpdateMediaDrm}
+          isResolving={isResolvingPlayer}
           vpnConfig={vpnConfig}
           vpnLocation={DEFAULT_VPN_LOCATION}
         />
@@ -1096,9 +1444,11 @@ export default function App() {
         isOpen={isSourcesOpen}
         onClose={() => setIsSourcesOpen(false)}
         sources={savedSources}
+        libraryItems={mediaList}
         syncProgress={syncProgress}
         onAddAndSyncSource={handleAddAndSyncSource}
         onSyncSource={syncSingleSource}
+        onAttachSourceLinks={handleAttachLinksForSource}
         onSyncAll={handleSyncAll}
         onStopSync={handleStopSync}
         onRemoveSource={handleRemoveSource}
@@ -1123,6 +1473,7 @@ export default function App() {
           watchlist.length > 0
         }
         onClearSavedData={handleClearSavedData}
+        onPlayDirectStream={handlePlayDirectStream}
       />
 
       {/* VPN & Privacy Routing Settings Modal */}

@@ -1,4 +1,5 @@
 import { CategoryShelf, MediaItem, SavedWebsiteSource, SiteCategory, SourceShelfGroup } from '../types/index.ts';
+import { getSafeMediaUrl, getSafePreviewVideoUrl } from './safeUrl.ts';
 
 export const MAX_SAVED_SOURCES = 3;
 
@@ -139,22 +140,38 @@ function pickPreferredSiteCategory(prev?: string, incoming?: string): string | u
 }
 
 /**
- * Merges incoming video items into existing library, deduping by streamUrl (ignoring #hash).
+ * Merges incoming video items into existing library, deduping by streamUrl (ignoring #hash)
+ * AND matching resolved streams against existing catalog cards via detailPageUrl so Stage 3
+ * attaches playable video links in-place without duplicating library entries.
  */
 export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): MediaItem[] {
   const byKey = new Map<string, MediaItem>();
+  const keyByDetailUrl = new Map<string, string>();
   const makeKey = (url: string) => (url || '').split('#')[0].trim();
+  const detailKeyOf = (item: MediaItem): string => {
+    const raw = item.detailPageUrl || (item.sourceKind === 'catalog' ? item.streamUrl : '');
+    return raw ? normalizeUrlKey(raw) : '';
+  };
 
   for (const item of filterVideoOnlyItems(existing)) {
     const key = makeKey(item.streamUrl);
-    if (key) byKey.set(key, item);
+    if (!key) continue;
+    byKey.set(key, item);
+    const dk = detailKeyOf(item);
+    if (dk) keyByDetailUrl.set(dk, key);
   }
+
   for (const item of filterVideoOnlyItems(incoming)) {
     const key = makeKey(item.streamUrl);
     if (!key) continue;
-    const prev = byKey.get(key);
+    const dk = detailKeyOf(item);
+
+    let matchedKey = byKey.has(key) ? key : dk ? keyByDetailUrl.get(dk) : undefined;
+    const prev = matchedKey ? byKey.get(matchedKey) : undefined;
+
     if (!prev) {
       byKey.set(key, item);
+      if (dk) keyByDetailUrl.set(dk, key);
     } else {
       const mergedCategories = mergeCategoryLabels(
         prev.siteCategories,
@@ -171,9 +188,13 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
       // Keep richer metadata (thumbnail / previewVideoUrl / siteCategory / resolved direct mp4 over catalog card)
       const incomingUpgradesSource = prev.sourceKind === 'catalog' && item.sourceKind !== 'catalog';
       if (incomingUpgradesSource) {
-        byKey.set(key, {
+        const upgradedDetailUrl = prev.detailPageUrl || item.detailPageUrl || (prev.sourceKind === 'catalog' ? prev.streamUrl : undefined);
+        const upgradedItem: MediaItem = {
           ...prev,
           ...item,
+          id: prev.id || item.id,
+          detailPageUrl: upgradedDetailUrl,
+          playLinkAttached: true,
           thumbnail: item.thumbnail || prev.thumbnail,
           backdrop: item.backdrop || prev.backdrop || item.thumbnail || prev.thumbnail,
           previewVideoUrl: item.previewVideoUrl || prev.previewVideoUrl,
@@ -183,18 +204,31 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
           siteCategories: mergedCategories,
           sourceId: item.sourceId || prev.sourceId,
           sourceName: item.sourceName || prev.sourceName,
-        });
+          qualityVariants: item.qualityVariants && item.qualityVariants.length > 0 ? item.qualityVariants : prev.qualityVariants,
+        };
+        if (matchedKey && matchedKey !== key) {
+          byKey.delete(matchedKey);
+        }
+        byKey.set(key, upgradedItem);
+        const upgradedDk = detailKeyOf(upgradedItem);
+        if (upgradedDk) keyByDetailUrl.set(upgradedDk, key);
       } else {
         const prevCatCount = prev.siteCategories?.length ?? (prev.siteCategory ? 1 : 0);
         const nextCatCount = mergedCategories?.length ?? 0;
+        const incomingHasMoreVariants =
+          Boolean(item.qualityVariants && item.qualityVariants.length > (prev.qualityVariants?.length ?? 0));
         const needsEnrich =
           (!prev.thumbnail && Boolean(item.thumbnail)) ||
           (!prev.previewVideoUrl && Boolean(item.previewVideoUrl)) ||
           preferredCategory !== prev.siteCategory ||
           nextCatCount > prevCatCount ||
-          (!prev.description && Boolean(item.description));
+          (!prev.description && Boolean(item.description)) ||
+          incomingHasMoreVariants ||
+          (Boolean(item.drm) && !prev.drm) ||
+          (Boolean(item.playLinkAttached) && !prev.playLinkAttached);
+
         if (needsEnrich) {
-          byKey.set(key, {
+          const enriched: MediaItem = {
             ...prev,
             thumbnail: prev.thumbnail || item.thumbnail,
             backdrop: prev.backdrop || item.backdrop || prev.thumbnail || item.thumbnail,
@@ -205,13 +239,149 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
             siteCategories: mergedCategories,
             sourceId: prev.sourceId || item.sourceId,
             sourceName: prev.sourceName || item.sourceName,
-          });
+            detailPageUrl: prev.detailPageUrl || item.detailPageUrl,
+            qualityVariants: incomingHasMoreVariants ? item.qualityVariants : prev.qualityVariants,
+            drm: item.drm || prev.drm,
+            playLinkAttached: Boolean(prev.playLinkAttached || item.playLinkAttached),
+          };
+          if (matchedKey) byKey.set(matchedKey, enriched);
         }
       }
     }
   }
 
   return Array.from(byKey.values());
+}
+
+/**
+ * Attaches a resolved playable video stream + quality variants onto an existing library catalog item in-place.
+ */
+export function mergeStage3PlayLink(
+  existingLibrary: MediaItem[],
+  catalogItem: MediaItem,
+  bestItem: MediaItem | null,
+  variants: MediaItem[] = []
+): { updated: MediaItem[]; attachedItem: MediaItem | null; attached: boolean } {
+  if (!bestItem || !getSafeMediaUrl(bestItem.streamUrl)) {
+    return { updated: existingLibrary, attachedItem: null, attached: false };
+  }
+
+  const directVariants = variants.filter(
+    (v) => v && v.mediaType === 'video' && v.playMode !== 'external' && Boolean(getSafeMediaUrl(v.streamUrl))
+  );
+
+  const hydrated: MediaItem = {
+    ...bestItem,
+    id: catalogItem.id,
+    title: catalogItem.title && catalogItem.title.length >= 4 ? catalogItem.title : bestItem.title,
+    thumbnail: bestItem.thumbnail || catalogItem.thumbnail,
+    backdrop: bestItem.backdrop || catalogItem.backdrop || bestItem.thumbnail || catalogItem.thumbnail,
+    previewVideoUrl: catalogItem.previewVideoUrl || bestItem.previewVideoUrl,
+    description: catalogItem.description || bestItem.description,
+    category: bestItem.category || catalogItem.category,
+    siteCategory: catalogItem.siteCategory || bestItem.siteCategory,
+    siteCategoryUrl: catalogItem.siteCategoryUrl || bestItem.siteCategoryUrl,
+    siteCategories: catalogItem.siteCategories,
+    sourceId: catalogItem.sourceId,
+    sourceName: catalogItem.sourceName,
+    detailPageUrl: catalogItem.detailPageUrl || catalogItem.streamUrl,
+    playLinkAttached: true,
+    drm: bestItem.drm || catalogItem.drm,
+    qualityVariants: directVariants.length > 0 ? directVariants : undefined,
+  };
+
+  return {
+    updated: dedupeVideoItems(existingLibrary, [hydrated]),
+    attachedItem: hydrated,
+    attached: true,
+  };
+}
+
+/**
+ * Selects unresolved catalog items for a website distributed round-robin across all categories
+ * so Stage 3 attaches playable video links evenly across the whole library.
+ */
+export function planCatalogItemsToResolve(
+  items: MediaItem[],
+  sourceId: string,
+  maxToResolve = 30
+): MediaItem[] {
+  const candidates = filterVideoOnlyItems(items).filter(
+    (item) =>
+      item.sourceId === sourceId &&
+      item.sourceKind === 'catalog' &&
+      Boolean(getSafeMediaUrl(item.detailPageUrl || item.streamUrl))
+  );
+  if (candidates.length === 0 || maxToResolve <= 0) return [];
+
+  const buckets = new Map<string, MediaItem[]>();
+  for (const item of candidates) {
+    const catKey = (item.siteCategories?.[0] || item.siteCategory || 'General').toLowerCase();
+    const list = buckets.get(catKey);
+    if (list) list.push(item);
+    else buckets.set(catKey, [item]);
+  }
+
+  const queues = Array.from(buckets.values());
+  const planned: MediaItem[] = [];
+  const seenIds = new Set<string>();
+  let round = 0;
+
+  while (planned.length < maxToResolve) {
+    let addedInRound = false;
+    for (const q of queues) {
+      if (planned.length >= maxToResolve) break;
+      if (round < q.length) {
+        const next = q[round];
+        if (!seenIds.has(next.id)) {
+          seenIds.add(next.id);
+          planned.push(next);
+        }
+        addedInRound = true;
+      }
+    }
+    if (!addedInRound) break;
+    round++;
+  }
+
+  return planned;
+}
+
+export interface LibraryStats {
+  totalTitles: number;
+  withThumbnails: number;
+  withPreviews: number;
+  playLinksAttached: number;
+  catalogPending: number;
+}
+
+/**
+ * Computes transparent counts of titles, poster thumbnails, video previews, and attached play links.
+ */
+export function computeLibraryStats(items: MediaItem[], sourceId?: string): LibraryStats {
+  const scoped = filterVideoOnlyItems(items).filter((item) => !sourceId || item.sourceId === sourceId);
+  let withThumbnails = 0;
+  let withPreviews = 0;
+  let playLinksAttached = 0;
+  let catalogPending = 0;
+
+  for (const item of scoped) {
+    if (getSafeMediaUrl(item.thumbnail)) withThumbnails++;
+    if (getSafePreviewVideoUrl(item)) withPreviews++;
+    if (item.sourceKind !== 'catalog' || item.playLinkAttached) {
+      playLinksAttached++;
+    } else {
+      catalogPending++;
+    }
+  }
+
+  return {
+    totalTitles: scoped.length,
+    withThumbnails,
+    withPreviews,
+    playLinksAttached,
+    catalogPending,
+  };
 }
 
 export function mergeDiscoveredCategories(

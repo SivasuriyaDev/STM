@@ -3,9 +3,11 @@ import https from 'https';
 import dns from 'dns';
 import net from 'net';
 import tls from 'tls';
+import type { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import { validateUrlForScraping } from './ssrfValidator.ts';
 import { validateProxyUrlInput } from './dohResolver.ts';
 import { securityLogger } from './securityLogger.ts';
+import { isAllowedMediaProxyContentType, rewriteHlsManifestForProxy } from '../utils/playbackRecovery.ts';
 import type { DohProvider } from '../types/index.ts';
 
 export interface SandboxedFetchOptions {
@@ -738,6 +740,509 @@ export async function sandboxedFetchBinary(
       buffer: resData.buffer,
       finalUrl: validation.sanitizedUrl,
     };
+  }
+}
+
+function sanitizeRangeHeader(rawRange: unknown): string | undefined {
+  if (typeof rawRange !== 'string') return undefined;
+  const trimmed = rawRange.trim();
+  if (/^bytes=\d*-\d*(?:,\s*\d*-\d*)*$/i.test(trimmed) && trimmed.length <= 64) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function deriveSafeOriginHeader(rawUrl?: string): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}/`;
+    }
+  } catch {
+    // Ignore invalid referer URL
+  }
+  return undefined;
+}
+
+/**
+ * Streams a public video/audio/HLS asset safely through SSRF validation, DNS pinning,
+ * redirect re-validation, Range forwarding, Referer recovery, and strict media MIME allowlisting.
+ */
+export async function sandboxedProxyMediaStream(
+  targetUrl: string,
+  clientReq: ExpressRequest,
+  clientRes: ExpressResponse,
+  options: {
+    refererUrl?: string;
+    userAgent?: string;
+    buildProxyHref: (u: string, ref: string) => string;
+  }
+): Promise<void> {
+  const safeRange = sanitizeRangeHeader(clientReq.headers.range);
+  const safeUserAgent = sanitizeHeaderValue(
+    options.userAgent,
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    256
+  );
+
+  const preferredRef = deriveSafeOriginHeader(options.refererUrl);
+  // Build ordered Referer candidates for hotlink-protected CDNs
+  const refererStrategies: Array<'preferred' | 'self' | 'none'> = preferredRef
+    ? ['preferred', 'self', 'none']
+    : ['self', 'none'];
+
+  let lastStatus = 502;
+
+  for (let stratIdx = 0; stratIdx < refererStrategies.length; stratIdx++) {
+    const strategy = refererStrategies[stratIdx];
+    let currentUrl = targetUrl;
+    let redirectsRemaining = 4;
+    let retryNextStrategy = false;
+
+    while (true) {
+      const validation = await validateUrlForScraping(currentUrl);
+      if (!validation.isSafe || !validation.sanitizedUrl || !validation.resolvedIps?.length) {
+        if (!clientRes.headersSent) {
+          clientRes.status(403).json({ success: false, error: '[SECURITY HARDENING] Media host blocked' });
+        }
+        return;
+      }
+
+      const parsed = new URL(validation.sanitizedUrl);
+      const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+      const isHttps = parsed.protocol === 'https:';
+      const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
+      const chosenIp = validation.resolvedIps[0];
+      const chosenFamily = chosenIp.includes(':') ? 6 : 4;
+
+      const reqHeaders: Record<string, string> = {
+        Host: parsed.host,
+        'User-Agent': safeUserAgent,
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+      };
+      if (safeRange) {
+        reqHeaders.Range = safeRange;
+      }
+      if (strategy === 'preferred' && preferredRef) {
+        reqHeaders.Referer = preferredRef;
+        reqHeaders.Origin = preferredRef.replace(/\/$/, '');
+      } else if (strategy === 'self') {
+        reqHeaders.Referer = `${parsed.origin}/`;
+      }
+
+      const outcome = await new Promise<
+        | { kind: 'redirect'; location: string }
+        | { kind: 'retry-strategy'; status: number }
+        | { kind: 'done' }
+      >((resolve, reject) => {
+        let settled = false;
+        const finish = (val: { kind: 'redirect'; location: string } | { kind: 'retry-strategy'; status: number } | { kind: 'done' }) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(connectTimer);
+            resolve(val);
+          }
+        };
+
+        const client = isHttps ? https : http;
+        const upstreamReq = client.request(
+          {
+            hostname: normalizedHost,
+            port: targetPort,
+            path: parsed.pathname + parsed.search,
+            method: 'GET',
+            servername: isHttps ? normalizedHost : undefined,
+            headers: reqHeaders,
+            lookup: (_h, opts, cb) => {
+              if (opts && opts.all) cb(null, [{ address: chosenIp, family: chosenFamily }]);
+              else cb(null, chosenIp, chosenFamily);
+            },
+          },
+          (upstreamRes) => {
+            clearTimeout(connectTimer);
+            const statusCode = upstreamRes.statusCode || 200;
+
+            if ([301, 302, 303, 307, 308].includes(statusCode) && upstreamRes.headers.location) {
+              const loc = Array.isArray(upstreamRes.headers.location)
+                ? upstreamRes.headers.location[0]
+                : upstreamRes.headers.location;
+              upstreamRes.resume();
+              finish({ kind: 'redirect', location: loc });
+              return;
+            }
+
+            if ((statusCode === 403 || statusCode === 401) && stratIdx < refererStrategies.length - 1) {
+              upstreamRes.resume();
+              finish({ kind: 'retry-strategy', status: statusCode });
+              return;
+            }
+
+            lastStatus = statusCode;
+            if (statusCode >= 400) {
+              upstreamRes.resume();
+              if (!clientRes.headersSent) {
+                clientRes.status(statusCode).end();
+              }
+              finish({ kind: 'done' });
+              return;
+            }
+
+            const rawCt = String(upstreamRes.headers['content-type'] || '');
+            const mimeCheck = isAllowedMediaProxyContentType(rawCt, validation.sanitizedUrl!);
+            if (!mimeCheck.allowed) {
+              upstreamRes.destroy();
+              upstreamReq.destroy();
+              if (!clientRes.headersSent) {
+                clientRes.status(415).json({
+                  success: false,
+                  error: '[SECURITY HARDENING] Blocked non-media content type from proxy',
+                });
+              }
+              finish({ kind: 'done' });
+              return;
+            }
+
+            // Rewrite M3U8 playlists so CORS-protected manifests and segments stream cleanly
+            if (mimeCheck.normalizedType === 'application/vnd.apple.mpegurl') {
+              const chunks: Buffer[] = [];
+              let total = 0;
+              const MAX_PLAYLIST_BYTES = 1024 * 1024;
+              upstreamRes.on('data', (chunk: Buffer) => {
+                total += chunk.length;
+                if (total > MAX_PLAYLIST_BYTES) {
+                  upstreamRes.destroy();
+                  if (!clientRes.headersSent) clientRes.status(413).end();
+                  finish({ kind: 'done' });
+                  return;
+                }
+                chunks.push(chunk);
+              });
+              upstreamRes.on('end', () => {
+                if (settled) return;
+                const playlistText = Buffer.concat(chunks).toString('utf-8');
+                const rewritten = rewriteHlsManifestForProxy(
+                  playlistText,
+                  validation.sanitizedUrl!,
+                  options.refererUrl || parsed.origin,
+                  options.buildProxyHref
+                );
+                if (!clientRes.headersSent) {
+                  clientRes.status(200);
+                  clientRes.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+                  clientRes.setHeader('Cache-Control', 'no-store');
+                  clientRes.setHeader('Access-Control-Allow-Origin', '*');
+                  clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
+                  clientRes.setHeader('X-Content-Type-Options', 'nosniff');
+                  clientRes.send(rewritten);
+                }
+                finish({ kind: 'done' });
+              });
+              upstreamRes.on('error', (err) => {
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+              });
+              return;
+            }
+
+            // Direct binary streaming with full HTTP Range seeking support
+            if (!clientRes.headersSent) {
+              clientRes.status(statusCode);
+              clientRes.setHeader('Content-Type', mimeCheck.normalizedType);
+              clientRes.setHeader('Accept-Ranges', String(upstreamRes.headers['accept-ranges'] || 'bytes'));
+              if (upstreamRes.headers['content-length']) {
+                clientRes.setHeader('Content-Length', upstreamRes.headers['content-length']);
+              }
+              if (upstreamRes.headers['content-range']) {
+                clientRes.setHeader('Content-Range', upstreamRes.headers['content-range']);
+              }
+              clientRes.setHeader('Cache-Control', 'private, max-age=600');
+              clientRes.setHeader('Access-Control-Allow-Origin', '*');
+              clientRes.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+              clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
+              clientRes.setHeader('X-Content-Type-Options', 'nosniff');
+            }
+
+            const onClientClose = () => {
+              upstreamRes.destroy();
+              upstreamReq.destroy();
+              finish({ kind: 'done' });
+            };
+            clientReq.once('close', onClientClose);
+
+            upstreamRes.on('end', () => {
+              clientReq.off('close', onClientClose);
+              finish({ kind: 'done' });
+            });
+            upstreamRes.on('error', () => {
+              clientReq.off('close', onClientClose);
+              upstreamReq.destroy();
+              finish({ kind: 'done' });
+            });
+
+            upstreamRes.pipe(clientRes);
+          }
+        );
+
+        const connectTimer = setTimeout(() => {
+          upstreamReq.destroy(new Error('[EXECUTION TIMEOUT] Media proxy connect timed out'));
+        }, 9000);
+
+        upstreamReq.on('error', (err) => {
+          clearTimeout(connectTimer);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+
+        upstreamReq.end();
+      });
+
+      if (outcome.kind === 'redirect') {
+        if (redirectsRemaining <= 0) {
+          if (!clientRes.headersSent) clientRes.status(508).end();
+          return;
+        }
+        try {
+          currentUrl = new URL(outcome.location, validation.sanitizedUrl).toString();
+        } catch {
+          if (!clientRes.headersSent) clientRes.status(400).end();
+          return;
+        }
+        redirectsRemaining--;
+        continue;
+      }
+
+      if (outcome.kind === 'retry-strategy') {
+        lastStatus = outcome.status;
+        retryNextStrategy = true;
+        break;
+      }
+
+      return;
+    }
+
+    if (!retryNextStrategy) return;
+  }
+
+  if (!clientRes.headersSent) {
+    clientRes.status(lastStatus || 502).end();
+  }
+}
+
+const FORBIDDEN_LICENSE_HDR_RE = /^(?:host|cookie|set-cookie|connection|content-length|transfer-encoding|upgrade|x-forwarded-for|x-forwarded-host|x-forwarded-proto|x-real-ip)$/i;
+
+/**
+ * SSRF-hardened DRM license proxy (Widevine / PlayReady / FairPlay / ClearKey).
+ * Validates initial URL and every redirect with DNS pinning, enforces payload limits,
+ * and relays license challenges cleanly without logging secrets or challenge bytes.
+ */
+export async function sandboxedProxyDrmLicense(
+  targetUrl: string,
+  method: 'GET' | 'POST',
+  bodyBuffer: Buffer,
+  clientReqHeaders: Record<string, string | string[] | undefined>,
+  clientRes: ExpressResponse,
+  options: { refererUrl?: string; userAgent?: string } = {}
+): Promise<void> {
+  if (bodyBuffer.length > 256 * 1024) {
+    if (!clientRes.headersSent) {
+      clientRes.status(413).json({ success: false, error: 'DRM license request exceeds 256KB limit' });
+    }
+    return;
+  }
+
+  const safeUserAgent = sanitizeHeaderValue(options.userAgent, DEFAULT_USER_AGENT, 256);
+  let currentUrl = targetUrl;
+  let currentMethod: 'GET' | 'POST' = method;
+  let redirectsRemaining = 3;
+
+  // Forward only safe license-specific headers from caller
+  const extraHeaders: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(clientReqHeaders)) {
+    const key = rawKey.toLowerCase();
+    if (FORBIDDEN_LICENSE_HDR_RE.test(key)) continue;
+    if (
+      key === 'content-type' ||
+      key === 'accept' ||
+      key === 'authorization' ||
+      key === 'soapaction' ||
+      key.startsWith('x-')
+    ) {
+      const valStr = Array.isArray(rawVal) ? rawVal[0] : rawVal;
+      const cleanVal = sanitizeHeaderValue(valStr, '', 1024);
+      if (cleanVal) extraHeaders[rawKey] = cleanVal;
+    }
+  }
+
+  let preferredOrigin = '';
+  if (options.refererUrl) {
+    try {
+      const refParsed = new URL(options.refererUrl);
+      if (refParsed.protocol === 'http:' || refParsed.protocol === 'https:') {
+        preferredOrigin = refParsed.origin;
+      }
+    } catch {}
+  }
+
+  while (true) {
+    const validation = await validateUrlForScraping(currentUrl);
+    if (!validation.isSafe || !validation.sanitizedUrl || !validation.resolvedIps?.length) {
+      if (!clientRes.headersSent) {
+        clientRes.status(403).json({ success: false, error: '[SECURITY HARDENING] DRM license host blocked' });
+      }
+      return;
+    }
+
+    const parsed = new URL(validation.sanitizedUrl);
+    const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    const isHttps = parsed.protocol === 'https:';
+    const targetPort = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
+    const chosenIp = validation.resolvedIps[0];
+    const chosenFamily = chosenIp.includes(':') ? 6 : 4;
+
+    const reqHeaders: Record<string, string> = {
+      Host: parsed.host,
+      'User-Agent': safeUserAgent,
+      Accept: '*/*',
+      ...extraHeaders,
+    };
+    if (currentMethod === 'POST') {
+      reqHeaders['Content-Length'] = String(bodyBuffer.length);
+      if (!reqHeaders['content-type'] && !reqHeaders['Content-Type']) {
+        reqHeaders['Content-Type'] = 'application/octet-stream';
+      }
+    }
+    if (preferredOrigin) {
+      reqHeaders.Referer = `${preferredOrigin}/`;
+      reqHeaders.Origin = preferredOrigin;
+    }
+
+    const outcome = await new Promise<
+      | { kind: 'redirect'; status: number; location: string }
+      | { kind: 'done' }
+    >((resolve, reject) => {
+      let settled = false;
+      const finish = (val: { kind: 'redirect'; status: number; location: string } | { kind: 'done' }) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      };
+
+      const client = isHttps ? https : http;
+      const upstreamReq = client.request(
+        {
+          hostname: normalizedHost,
+          port: targetPort,
+          path: parsed.pathname + parsed.search,
+          method: currentMethod,
+          servername: isHttps ? normalizedHost : undefined,
+          headers: reqHeaders,
+          lookup: (_h, opts, cb) => {
+            if (opts && opts.all) cb(null, [{ address: chosenIp, family: chosenFamily }]);
+            else cb(null, chosenIp, chosenFamily);
+          },
+        },
+        (upstreamRes) => {
+          const statusCode = upstreamRes.statusCode || 200;
+          if ([301, 302, 303, 307, 308].includes(statusCode) && upstreamRes.headers.location) {
+            const loc = Array.isArray(upstreamRes.headers.location)
+              ? upstreamRes.headers.location[0]
+              : upstreamRes.headers.location;
+            upstreamRes.resume();
+            finish({ kind: 'redirect', status: statusCode, location: loc });
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let total = 0;
+          const MAX_LICENSE_BYTES = 512 * 1024;
+          upstreamRes.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > MAX_LICENSE_BYTES) {
+              upstreamRes.destroy();
+              if (!clientRes.headersSent) clientRes.status(502).end();
+              finish({ kind: 'done' });
+              return;
+            }
+            chunks.push(chunk);
+          });
+
+          upstreamRes.on('end', () => {
+            if (settled) return;
+            const payload = Buffer.concat(chunks);
+            const rawCt = String(upstreamRes.headers['content-type'] || 'application/octet-stream')
+              .split(';')[0]
+              .trim()
+              .toLowerCase();
+            const safeCt = /^(?:application\/octet-stream|application\/json|text\/xml|application\/soap\+xml|text\/plain|application\/vnd\.ms-playready)/i.test(rawCt)
+              ? rawCt
+              : 'application/octet-stream';
+
+            if (!clientRes.headersSent) {
+              clientRes.status(statusCode);
+              clientRes.setHeader('Content-Type', safeCt);
+              clientRes.setHeader('Cache-Control', 'no-store');
+              clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
+              clientRes.setHeader('X-Content-Type-Options', 'nosniff');
+              clientRes.send(payload);
+            }
+            finish({ kind: 'done' });
+          });
+
+          upstreamRes.on('error', (err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          });
+        }
+      );
+
+      const timer = setTimeout(() => {
+        upstreamReq.destroy(new Error('[EXECUTION TIMEOUT] DRM license request timed out'));
+      }, 8000);
+
+      upstreamReq.on('error', (err) => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      if (currentMethod === 'POST' && bodyBuffer.length > 0) {
+        upstreamReq.write(bodyBuffer);
+      }
+      upstreamReq.end();
+    });
+
+    if (outcome.kind === 'redirect') {
+      if (redirectsRemaining <= 0) {
+        if (!clientRes.headersSent) clientRes.status(508).end();
+        return;
+      }
+      try {
+        currentUrl = new URL(outcome.location, validation.sanitizedUrl).toString();
+      } catch {
+        if (!clientRes.headersSent) clientRes.status(400).end();
+        return;
+      }
+      if ([301, 302, 303].includes(outcome.status)) {
+        currentMethod = 'GET';
+      }
+      redirectsRemaining--;
+      continue;
+    }
+
+    return;
   }
 }
 

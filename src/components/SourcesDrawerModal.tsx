@@ -1,24 +1,44 @@
 import React, { useState } from 'react';
-import { X, Plus, RefreshCw, Trash2, Globe, Loader2, Square, Server, Lock, Shield, AlertCircle, CheckCircle2 } from 'lucide-react';
-import { SavedWebsiteSource } from '../types/index.ts';
-import { MAX_SAVED_SOURCES, normalizeSourceUrl, canAddSource } from '../utils/sourceManager.ts';
+import {
+  X,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Loader2,
+  Square,
+  Server,
+  Lock,
+  Shield,
+  AlertCircle,
+  CheckCircle2,
+  Link2,
+  KeyRound,
+  Play,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
+import { DrmSystemType, MediaItem, SavedWebsiteSource, SyncProgressState } from '../types/index.ts';
+import { getSafeMediaUrl } from '../utils/safeUrl.ts';
+import { isHlsStreamUrl } from '../utils/playbackRecovery.ts';
+import { isDashStreamUrl, parseClearKeyInput, sanitizeDrmConfig } from '../utils/drmSupport.ts';
+import {
+  MAX_SAVED_SOURCES,
+  normalizeSourceUrl,
+  canAddSource,
+  computeLibraryStats,
+} from '../utils/sourceManager.ts';
 
-export interface SyncProgressState {
-  sourceId: string;
-  sourceName: string;
-  stage: string;
-  loadedCategories: number;
-  totalCategories: number;
-  videosFound: number;
-}
+export type { SyncProgressState };
 
 interface SourcesDrawerModalProps {
   isOpen: boolean;
   onClose: () => void;
   sources: SavedWebsiteSource[];
+  libraryItems?: MediaItem[];
   syncProgress: SyncProgressState | null;
   onAddAndSyncSource: (url: string, hostname: string, customName?: string) => void;
   onSyncSource: (source: SavedWebsiteSource) => void;
+  onAttachSourceLinks?: (source: SavedWebsiteSource) => void;
   onSyncAll: () => void;
   onStopSync: () => void;
   onRemoveSource: (sourceId: string) => void;
@@ -29,15 +49,28 @@ interface SourcesDrawerModalProps {
   onOpenVpn?: () => void;
   hasSavedData?: boolean;
   onClearSavedData?: () => void;
+  onPlayDirectStream?: (item: MediaItem) => void;
+}
+
+function getProgressPercent(progress: SyncProgressState): number {
+  if (progress.step === 1) return 15;
+  if (progress.step === 2) {
+    if (progress.totalCategories <= 0) return 35;
+    return 20 + Math.round((progress.loadedCategories / progress.totalCategories) * 45);
+  }
+  if (progress.linksTotal <= 0) return 90;
+  return 65 + Math.round((progress.linksAttached / progress.linksTotal) * 35);
 }
 
 export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   isOpen,
   onClose,
   sources,
+  libraryItems = [],
   syncProgress,
   onAddAndSyncSource,
   onSyncSource,
+  onAttachSourceLinks,
   onSyncAll,
   onStopSync,
   onRemoveSource,
@@ -48,12 +81,23 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   onOpenVpn,
   hasSavedData = false,
   onClearSavedData,
+  onPlayDirectStream,
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [labelInput, setLabelInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearedNotice, setClearedNotice] = useState(false);
+
+  // Direct Stream / DRM quick launcher state
+  const [showDirectDrm, setShowDirectDrm] = useState(false);
+  const [directStreamUrl, setDirectStreamUrl] = useState('');
+  const [directTitle, setDirectTitle] = useState('');
+  const [directDrmSystem, setDirectDrmSystem] = useState<'none' | DrmSystemType>('none');
+  const [directLicenseUrl, setDirectLicenseUrl] = useState('');
+  const [directClearKeys, setDirectClearKeys] = useState('');
+  const [directUseProxy, setDirectUseProxy] = useState(false);
+  const [directError, setDirectError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -78,7 +122,86 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
     setLabelInput('');
   };
 
+  const handleLaunchDirectStream = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onPlayDirectStream) return;
+    setDirectError(null);
+
+    const safeStream = getSafeMediaUrl(directStreamUrl.trim());
+    if (!safeStream) {
+      setDirectError('Enter a valid https:// or http:// stream URL (.mpd, .m3u8, .mp4).');
+      return;
+    }
+
+    let parsedClearKeys: Record<string, string> | undefined;
+    if (directDrmSystem === 'clearkey') {
+      parsedClearKeys = parseClearKeyInput(directClearKeys);
+      if (!parsedClearKeys) {
+        setDirectError('Enter ClearKey pair as keyId:key (32-char hex or base64url).');
+        return;
+      }
+    } else if (directDrmSystem !== 'none' && directLicenseUrl.trim() && !getSafeMediaUrl(directLicenseUrl.trim())) {
+      setDirectError('Enter a valid https:// or http:// DRM license URL.');
+      return;
+    }
+
+    const drmCfg =
+      directDrmSystem === 'none'
+        ? undefined
+        : sanitizeDrmConfig({
+            system: directDrmSystem,
+            licenseUrl: directDrmSystem !== 'clearkey' ? directLicenseUrl.trim() || undefined : undefined,
+            clearKeys: parsedClearKeys,
+            useLicenseProxy: directUseProxy,
+          });
+
+    const format = isDashStreamUrl(safeStream) ? 'dash' : isHlsStreamUrl(safeStream) ? 'hls' : 'mp4';
+    let hostName = 'Direct Stream';
+    try {
+      hostName = new URL(safeStream).hostname.replace(/^www\./, '');
+    } catch {}
+
+    const item: MediaItem = {
+      id: 'drm-' + Math.random().toString(36).substring(2, 9),
+      title: directTitle.trim() || `${format.toUpperCase()} Stream (${hostName})`,
+      description: drmCfg ? 'Direct DRM-protected media stream' : 'Direct media stream',
+      sourceUrl: safeStream,
+      streamUrl: safeStream,
+      mediaType: 'video',
+      format,
+      resolution: 'Auto',
+      duration: 0,
+      durationFormatted: 'STREAM',
+      thumbnail: '',
+      artistOrCreator: hostName,
+      category: 'Movies & Features',
+      siteCategory: drmCfg ? 'DRM Streams' : 'Direct Streams',
+      tags: ['DIRECT', format.toUpperCase(), ...(drmCfg ? ['DRM'] : [])],
+      extractedAt: new Date().toISOString(),
+      verifiedSafe: true,
+      sourceKind: 'stream',
+      playMode: 'direct',
+      playLinkAttached: true,
+      ...(drmCfg ? { drm: drmCfg } : {}),
+      securityChecks: {
+        ssrfClean: true,
+        noXss: true,
+        validProtocol: true,
+        mimeVerified: true,
+      },
+    };
+
+    onPlayDirectStream(item);
+    setDirectStreamUrl('');
+    setDirectTitle('');
+    setDirectLicenseUrl('');
+    setDirectClearKeys('');
+    setDirectError(null);
+    onClose();
+  };
+
   const slots = Array.from({ length: MAX_SAVED_SOURCES }, (_, idx) => sources[idx] || null);
+  const overallStats = computeLibraryStats(libraryItems);
 
   return (
     <div
@@ -102,7 +225,9 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
               Saved Video Websites
             </h2>
             <p className="text-xs sm:text-sm text-slate-400 mt-0.5 tabular-nums">
-              Save up to {MAX_SAVED_SOURCES} websites — all categories load automatically
+              {overallStats.totalTitles > 0
+                ? `${overallStats.totalTitles} video titles · ${overallStats.withThumbnails} thumbnails · ${overallStats.withPreviews} previews · ${overallStats.playLinksAttached} play links ready`
+                : `Save up to ${MAX_SAVED_SOURCES} websites — categories, pages, titles & play links organize automatically`}
             </p>
           </div>
           <button
@@ -117,14 +242,14 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="p-5 sm:p-6 space-y-5 overflow-y-auto flex-1">
-          {/* Live Sync Progress */}
+          {/* 3-Stage Live Sync Progress */}
           {syncProgress && (
-            <div className="p-4 rounded-xl bg-[#13223b] border border-[#1d7bf5]/35 space-y-2.5">
+            <div className="p-4 rounded-xl bg-[#13223b] border border-[#1d7bf5]/35 space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <Loader2 className="w-4 h-4 text-[#3b9eff] animate-spin shrink-0" />
                   <span className="text-sm font-semibold text-white truncate">
-                    Syncing {syncProgress.sourceName}
+                    Building library for {syncProgress.sourceName}
                   </span>
                 </div>
                 <button
@@ -136,22 +261,48 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                   Stop
                 </button>
               </div>
-              <p className="text-xs text-slate-300 tabular-nums">
-                {syncProgress.stage} · {syncProgress.videosFound} videos found
+
+              {/* 3-Step Pipeline Status */}
+              <div className="grid grid-cols-3 gap-2 text-[11px]">
+                {[
+                  { num: 1 as const, label: '1. Categories' },
+                  { num: 2 as const, label: '2. Pages & Titles' },
+                  { num: 3 as const, label: '3. Play Links' },
+                ].map((s) => {
+                  const done = syncProgress.step > s.num;
+                  const active = syncProgress.step === s.num;
+                  return (
+                    <div
+                      key={s.num}
+                      className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 truncate ${
+                        active
+                          ? 'bg-[#1d7bf5]/20 border-[#1d7bf5]/50 text-white font-semibold'
+                          : done
+                          ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-300 font-medium'
+                          : 'bg-white/[0.03] border-white/[0.06] text-slate-400'
+                      }`}
+                    >
+                      {done && <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />}
+                      <span className="truncate">{s.label}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <p className="text-xs text-slate-200 truncate">{syncProgress.stage}</p>
+              <p className="text-[11px] text-slate-400 tabular-nums">
+                {syncProgress.categoriesFound} categories · {syncProgress.pagesCrawled} pages · {syncProgress.videosFound} video titles ·{' '}
+                {syncProgress.thumbnailsFound} thumbs · {syncProgress.previewsFound} previews ·{' '}
+                {syncProgress.linksAttached}
+                {syncProgress.linksTotal > 0 ? `/${syncProgress.linksTotal}` : ''} play links
               </p>
-              {syncProgress.totalCategories > 0 && (
-                <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
-                  <div
-                    className="h-full bg-[#1d7bf5] transition-all duration-300"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.round((syncProgress.loadedCategories / syncProgress.totalCategories) * 100)
-                      )}%`,
-                    }}
-                  />
-                </div>
-              )}
+
+              <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-[#1d7bf5] transition-all duration-300"
+                  style={{ width: `${Math.min(100, getProgressPercent(syncProgress))}%` }}
+                />
+              </div>
             </div>
           )}
 
@@ -167,8 +318,28 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
 
           {/* 3 Website Slots */}
           <div className="space-y-3">
-            {slots.map((source, idx) =>
-              source ? (
+            {slots.map((source, idx) => {
+              if (!source) {
+                return (
+                  <div
+                    key={`empty-slot-${idx}`}
+                    className="px-4 py-3.5 rounded-xl border border-dashed border-white/[0.12] flex items-center gap-3 text-slate-500"
+                  >
+                    <div className="w-10 h-10 rounded-lg bg-white/[0.03] flex items-center justify-center shrink-0 font-display font-semibold text-sm tabular-nums">
+                      {idx + 1}
+                    </div>
+                    <span className="text-xs sm:text-sm">Empty website slot</span>
+                  </div>
+                );
+              }
+
+              const liveStats = computeLibraryStats(libraryItems, source.id);
+              const titleCount = liveStats.totalTitles || source.videoCount;
+              const thumbCount = liveStats.totalTitles > 0 ? liveStats.withThumbnails : (source.thumbnailCount ?? 0);
+              const previewCount = liveStats.totalTitles > 0 ? liveStats.withPreviews : (source.previewCount ?? 0);
+              const attachedCount = liveStats.totalTitles > 0 ? liveStats.playLinksAttached : (source.attachedLinkCount ?? 0);
+
+              return (
                 <div
                   key={source.id}
                   className="p-4 rounded-xl bg-[#111a2b] border border-white/[0.08] flex items-center justify-between gap-3"
@@ -189,9 +360,21 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                           <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         )}
                       </div>
-                      <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
-                        {source.hostname} · {source.categoryCount} {source.categoryCount === 1 ? 'category' : 'categories'} · {source.videoCount} {source.videoCount === 1 ? 'video' : 'videos'}
+                      <p className="text-xs text-slate-400 truncate mt-0.5">
+                        {source.hostname}
                       </p>
+                      <p className="text-[11px] text-slate-300 mt-1 leading-relaxed tabular-nums">
+                        {source.categoryCount} {source.categoryCount === 1 ? 'category' : 'categories'} ·{' '}
+                        {typeof source.pagesScanned === 'number' && source.pagesScanned > 0
+                          ? `${source.pagesScanned} ${source.pagesScanned === 1 ? 'page' : 'pages'} · `
+                          : ''}
+                        {titleCount} video {titleCount === 1 ? 'title' : 'titles'}
+                      </p>
+                      {titleCount > 0 && (
+                        <p className="text-[11px] text-slate-400 leading-relaxed tabular-nums">
+                          {thumbCount} thumbs · {previewCount} previews · {attachedCount}/{titleCount} play links attached
+                        </p>
+                      )}
                       {source.status === 'error' && source.errorMessage && (
                         <p className="text-xs text-amber-300 mt-1 line-clamp-1">
                           {source.errorMessage}
@@ -201,6 +384,19 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {onAttachSourceLinks && liveStats.catalogPending > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onAttachSourceLinks(source)}
+                        disabled={isBusy}
+                        title={`Find & attach play links (${liveStats.catalogPending} remaining)`}
+                        aria-label={`Attach play links for ${source.name}`}
+                        className="h-9 px-2.5 rounded-lg bg-[#1d7bf5]/20 hover:bg-[#1d7bf5]/35 text-[#7ec2ff] text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Attach</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onSyncSource(source)}
@@ -223,18 +419,8 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                     </button>
                   </div>
                 </div>
-              ) : (
-                <div
-                  key={`empty-slot-${idx}`}
-                  className="px-4 py-3.5 rounded-xl border border-dashed border-white/[0.12] flex items-center gap-3 text-slate-500"
-                >
-                  <div className="w-10 h-10 rounded-lg bg-white/[0.03] flex items-center justify-center shrink-0 font-display font-semibold text-sm tabular-nums">
-                    {idx + 1}
-                  </div>
-                  <span className="text-xs sm:text-sm">Empty website slot</span>
-                </div>
-              )
-            )}
+              );
+            })}
           </div>
 
           {/* Add New Website Form */}
@@ -283,6 +469,120 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                 </p>
               )}
             </form>
+          )}
+
+          {/* Direct Stream / DRM Link Launcher */}
+          {onPlayDirectStream && (
+            <div className="pt-3 border-t border-white/[0.08] space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowDirectDrm((prev) => !prev)}
+                className="w-full flex items-center justify-between text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[#6db5ff]" />
+                  <span>Play Direct Stream / DRM Link (.mpd / .m3u8)</span>
+                </span>
+                {showDirectDrm ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                )}
+              </button>
+
+              {showDirectDrm && (
+                <form onSubmit={handleLaunchDirectStream} className="p-3.5 rounded-xl bg-[#111a2b] border border-white/[0.08] space-y-2.5">
+                  <input
+                    type="url"
+                    inputMode="url"
+                    value={directStreamUrl}
+                    onChange={(e) => {
+                      setDirectStreamUrl(e.target.value);
+                      if (directError) setDirectError(null);
+                    }}
+                    placeholder="https://cdn.example.com/manifest.mpd or .m3u8"
+                    aria-label="Direct stream URL"
+                    className="w-full h-10 px-3 rounded-lg bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                  />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={directTitle}
+                      onChange={(e) => setDirectTitle(e.target.value)}
+                      placeholder="Title (optional)"
+                      aria-label="Stream title"
+                      maxLength={80}
+                      className="h-10 px-3 rounded-lg bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    />
+                    <select
+                      value={directDrmSystem}
+                      onChange={(e) => setDirectDrmSystem(e.target.value as 'none' | DrmSystemType)}
+                      aria-label="DRM key system"
+                      className="h-10 px-3 rounded-lg bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-xs text-white focus:outline-none"
+                    >
+                      <option value="none">No DRM (Standard / DASH)</option>
+                      <option value="widevine">Widevine DRM</option>
+                      <option value="playready">PlayReady DRM</option>
+                      <option value="clearkey">ClearKey DRM (kid:key)</option>
+                      <option value="fairplay">FairPlay DRM</option>
+                      <option value="auto">Auto (Widevine / PlayReady)</option>
+                    </select>
+                  </div>
+
+                  {directDrmSystem === 'clearkey' && (
+                    <input
+                      type="text"
+                      value={directClearKeys}
+                      onChange={(e) => setDirectClearKeys(e.target.value)}
+                      placeholder="keyIdHex:keyHex (32-char hex or base64url)"
+                      aria-label="ClearKey pair"
+                      className="w-full h-10 px-3 rounded-lg bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none"
+                    />
+                  )}
+
+                  {directDrmSystem !== 'none' && directDrmSystem !== 'clearkey' && (
+                    <div className="space-y-2">
+                      <input
+                        type="url"
+                        inputMode="url"
+                        value={directLicenseUrl}
+                        onChange={(e) => setDirectLicenseUrl(e.target.value)}
+                        placeholder="DRM License Server URL (https://...)"
+                        aria-label="DRM license URL"
+                        className="w-full h-10 px-3 rounded-lg bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                      />
+                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={directUseProxy}
+                          onChange={(e) => setDirectUseProxy(e.target.checked)}
+                          className="rounded border-white/20 bg-[#070b14] accent-[#1d7bf5]"
+                        />
+                        <span>Proxy license request via server (bypass CORS)</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {directError && (
+                    <p className="text-xs text-amber-300 flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      {directError}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      className="h-9 px-4 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      Play Stream
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
           )}
 
           {/* Clear Saved Data Section */}

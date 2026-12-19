@@ -2,16 +2,24 @@ import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { validateUrlForScraping } from './src/security/ssrfValidator.ts';
-import { sandboxedFetch, sandboxedFetchBinary, sanitizeHeaderValue, probeDownloadLink } from './src/security/sandboxedFetcher.ts';
+import {
+  sandboxedFetch,
+  sandboxedFetchBinary,
+  sandboxedProxyMediaStream,
+  sandboxedProxyDrmLicense,
+  sanitizeHeaderValue,
+  probeDownloadLink,
+} from './src/security/sandboxedFetcher.ts';
 import {
   formatFileSize,
   isMp4VideoUrlOrFile,
   extractMediaFromHtml,
+  discoverCrawlLinks,
   buildDirectMediaItem,
 } from './src/security/htmlSanitizer.ts';
 import { validateGitHubUrl, validateScraperConfig } from './src/security/githubConfigValidator.ts';
 import { crawlMediaBatch, buildDownloadCheckSummary } from './src/security/multiPageCrawler.ts';
-import { scraperRateLimiter, apiRateLimiter } from './src/security/rateLimiter.ts';
+import { scraperRateLimiter, apiRateLimiter, mediaProxyRateLimiter } from './src/security/rateLimiter.ts';
 import { securityLogger } from './src/security/securityLogger.ts';
 import { normalizeDohProvider, validateProxyUrlInput, resolveViaDoH } from './src/security/dohResolver.ts';
 import type { MediaItem } from './src/types/index.ts';
@@ -55,7 +63,8 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Range,Authorization,SOAPAction');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Accept-Ranges');
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
       }
@@ -63,15 +72,65 @@ async function startServer() {
     next();
   });
 
-  // Enforce body parser limits to prevent DOS/large payloads
-  app.use(express.json({ limit: '1mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
-
   // Helper to extract client IP safely without trusting spoofable X-Forwarded-For
   const getClientIp = (req: Request): string => {
     const raw = req.socket.remoteAddress || req.ip || '127.0.0.1';
     return raw.replace(/[^a-fA-F0-9.:]/g, '').slice(0, 64) || 'unknown';
   };
+
+  // -------------------------------------------------------------
+  // API ROUTE: SSRF-Hardened DRM License Proxy (Widevine / PlayReady / FairPlay)
+  // Mounted before express.json() so binary EME challenges pass through unmodified.
+  // -------------------------------------------------------------
+  app.all(
+    '/api/drm-license-proxy',
+    express.raw({ type: '*/*', limit: '256kb' }),
+    async (req: Request, res: Response) => {
+      if (req.method !== 'POST' && req.method !== 'GET') {
+        return res.status(405).json({ success: false, error: 'Method not allowed' });
+      }
+      const rateCheck = mediaProxyRateLimiter.allowRequest(getClientIp(req));
+      if (!rateCheck.allowed) {
+        res.setHeader('Retry-After', String(rateCheck.retryAfterSec ?? 2));
+        return res.status(429).json({ success: false, error: 'RATE_LIMIT_EXCEEDED' });
+      }
+      if (!mediaProxyRateLimiter.acquireJobSlot()) {
+        return res.status(503).json({ success: false, error: 'CONCURRENCY_LIMIT_REACHED' });
+      }
+
+      try {
+        const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+        const refererUrl = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+        if (!targetUrl || targetUrl.length > 2048) {
+          return res.status(400).json({ success: false, error: 'Valid license server URL is required' });
+        }
+        const bodyBuf = Buffer.isBuffer(req.body)
+          ? req.body
+          : typeof req.body === 'string'
+          ? Buffer.from(req.body, 'utf-8')
+          : Buffer.alloc(0);
+
+        await sandboxedProxyDrmLicense(
+          targetUrl,
+          req.method === 'GET' ? 'GET' : 'POST',
+          bodyBuf,
+          req.headers,
+          res,
+          { refererUrl: refererUrl || undefined }
+        );
+      } catch {
+        if (!res.headersSent) {
+          res.status(502).end();
+        }
+      } finally {
+        mediaProxyRateLimiter.releaseJobSlot();
+      }
+    }
+  );
+
+  // Enforce body parser limits to prevent DOS/large payloads
+  app.use(express.json({ limit: '1mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
   // Shared API rate-limiting middleware for non-scraper endpoints
   const checkApiRateLimit = (req: Request, res: Response, next: NextFunction) => {
@@ -157,6 +216,7 @@ async function startServer() {
         deepCrawl,
         mp4Only,
         includeCatalog,
+        categoryPagesOnly,
         maxPagesInBatch,
         queueUrls,
         visitedUrls,
@@ -209,6 +269,7 @@ async function startServer() {
         deepCrawl: deepCrawl !== false,
         mp4Only: resolvedMp4Only,
         includeCatalog: resolvedIncludeCatalog,
+        categoryPagesOnly: categoryPagesOnly === true,
         maxPagesInBatch:
           typeof maxPagesInBatch === 'number' && Number.isFinite(maxPagesInBatch)
             ? Math.max(1, Math.min(Math.floor(maxPagesInBatch), 8))
@@ -331,6 +392,49 @@ async function startServer() {
   });
 
   // -------------------------------------------------------------
+  // API ROUTE: SSRF-Hardened Streaming Media Proxy (MP4 / WebM / HLS)
+  // -------------------------------------------------------------
+  app.get('/api/media-proxy', async (req: Request, res: Response) => {
+    const rateCheck = mediaProxyRateLimiter.allowRequest(getClientIp(req));
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec ?? 2));
+      return res.status(429).json({
+        success: false,
+        error: 'RATE_LIMIT_EXCEEDED',
+      });
+    }
+
+    if (!mediaProxyRateLimiter.acquireJobSlot()) {
+      return res.status(503).json({
+        success: false,
+        error: 'CONCURRENCY_LIMIT_REACHED',
+      });
+    }
+
+    try {
+      const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      const refererUrl = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+      if (!targetUrl || targetUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'Valid media URL is required' });
+      }
+      await sandboxedProxyMediaStream(targetUrl, req, res, {
+        refererUrl: refererUrl || undefined,
+        buildProxyHref: (u: string, r: string) => {
+          const qs = new URLSearchParams({ url: u });
+          if (r && /^https?:\/\//i.test(r)) qs.set('ref', r);
+          return `/api/media-proxy?${qs.toString()}`;
+        },
+      });
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).end();
+      }
+    } finally {
+      mediaProxyRateLimiter.releaseJobSlot();
+    }
+  });
+
+  // -------------------------------------------------------------
   // API ROUTE: Resolve Catalog Content Card to Playable MP4 / Embed
   // -------------------------------------------------------------
   app.post('/api/scraper/resolve-item', checkApiRateLimit, async (req: Request, res: Response) => {
@@ -397,6 +501,80 @@ async function startServer() {
           includeCatalog: false,
         });
 
+        // Fallback 1: If strict mp4Only dropped playable HTML5 video formats (webm/m4v/mov/ogv/mkv), include them for click-to-play
+        if (!items.some((i) => i.playMode !== 'external') && resolvedMp4Only) {
+          const fallbackItems = extractMediaFromHtml(fetchRes.body, fetchRes.finalUrl, {
+            mp4Only: false,
+            includeCatalog: false,
+          }).filter(
+            (i) =>
+              i.mediaType === 'video' &&
+              ['mp4', 'hls', 'dash', 'webm', 'm4v', 'mov', 'ogv', 'mkv'].includes(i.format.toLowerCase())
+          );
+          if (fallbackItems.length > 0) {
+            items = fallbackItems;
+          }
+        }
+
+        // Fallback 2: Follow up to 2 1-hop intermediate download/player links when the watch page links to a separate mirror/player page
+        if (items.length === 0) {
+          const discovered = discoverCrawlLinks(fetchRes.body, fetchRes.finalUrl, new Set([fetchRes.finalUrl]), 8);
+          const hopCandidates = [
+            ...discovered.downloadLinks,
+            ...discovered.detailLinks.filter((u) => /\/(?:player|embed|play|watch|download|dl|stream|mirror|file)\b/i.test(u)),
+          ].slice(0, 2);
+
+          if (hopCandidates.length > 0) {
+            let refOrigin = '';
+            try {
+              refOrigin = `${new URL(fetchRes.finalUrl).origin}/`;
+            } catch {}
+            for (const hopUrl of hopCandidates) {
+              try {
+                const hopRes = await sandboxedFetch(hopUrl, {
+                  timeoutMs: 4500,
+                  maxSizeBytes: 2 * 1024 * 1024,
+                  userAgent: safeUserAgent,
+                  dohProvider: resolvedDohProvider,
+                  proxyUrl: resolvedProxyUrl,
+                  customHeaders: refOrigin ? { Referer: refOrigin } : undefined,
+                  stopOnBinaryMedia: true,
+                });
+                const hopCt = String(hopRes.headers['content-type'] || '');
+                if (
+                  hopRes.isBinaryMedia ||
+                  hopCt.toLowerCase().startsWith('video/') ||
+                  hopCt.toLowerCase().includes('mpegurl') ||
+                  hopCt.toLowerCase().includes('dash+xml') ||
+                  hopRes.detectedFilename
+                ) {
+                  const hopDirect = buildDirectMediaItem(
+                    hopRes.finalUrl,
+                    hopCt,
+                    hopRes.detectedFilename || '',
+                    hopRes.fileSizeBytes
+                  );
+                  if (hopDirect && hopDirect.mediaType === 'video') {
+                    items.push(hopDirect);
+                    break;
+                  }
+                } else if (hopRes.statusCode < 400) {
+                  const hopExtracted = extractMediaFromHtml(hopRes.body, hopRes.finalUrl, {
+                    mp4Only: false,
+                    includeCatalog: false,
+                  }).filter((i) => i.mediaType === 'video');
+                  if (hopExtracted.length > 0) {
+                    items.push(...hopExtracted);
+                    break;
+                  }
+                }
+              } catch {
+                // Ignore unreachable 1-hop mirror link
+              }
+            }
+          }
+        }
+
         // Probe up to 3 MP4 download candidates fast so click-to-play picks a real verified file first
         const toProbe = items
           .filter(
@@ -420,12 +598,7 @@ async function startServer() {
           );
           probes.forEach((probe, idx) => {
             const item = toProbe[idx];
-            const isMp4Probe = isMp4VideoUrlOrFile(
-              probe.finalUrl,
-              probe.contentType,
-              probe.detectedFilename
-            );
-            const accepted = probe.isDownloadableFile && (!resolvedMp4Only || isMp4Probe);
+            const accepted = probe.isDownloadableFile;
             item.downloadAvailable = accepted;
             item.verificationStatus = probe.blocked
               ? 'blocked'
@@ -446,16 +619,24 @@ async function startServer() {
         }
       }
 
-      // Rank best playable item: verified MP4 > direct MP4 > HLS/DASH > online-player embed > first
+      // Rank best playable item: verified MP4 > direct MP4 > HLS/DASH > browser-native WebM/M4V/MOV > other direct > online-player
       const rankItem = (i: (typeof items)[number]): number => {
-        if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 5;
-        if (i.playMode !== 'external' && i.format === 'mp4') return 4;
-        if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 3;
+        if (i.verificationStatus === 'html-page' || i.verificationStatus === 'blocked') return -1;
+        if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 6;
+        if (i.playMode !== 'external' && i.format === 'mp4') return 5;
+        if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 4;
+        if (i.playMode !== 'external' && ['webm', 'm4v', 'mov', 'ogv'].includes(i.format)) return 3;
         if (i.playMode !== 'external') return 2;
         if (i.sourceKind === 'online-player') return 1;
         return 0;
       };
       const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
+      if (bestItem) {
+        const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail;
+        const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
+        if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
+        if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
+      }
 
       return res.json({
         success: true,

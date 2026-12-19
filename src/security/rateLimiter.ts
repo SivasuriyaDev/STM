@@ -103,3 +103,5 @@ export class ScraperRateLimiter {
 
 export const scraperRateLimiter = new ScraperRateLimiter(60, 4);
 export const apiRateLimiter = new ScraperRateLimiter(60, 10);
+export const mediaProxyRateLimiter = new ScraperRateLimiter(600, 16);
+

@@ -8,6 +8,9 @@ import {
   createSavedSource,
   filterVideoOnlyItems,
   dedupeVideoItems,
+  mergeStage3PlayLink,
+  planCatalogItemsToResolve,
+  computeLibraryStats,
   planCategoryUrlsToAutoLoad,
   buildCategoryShelves,
   groupShelvesBySource,
@@ -206,5 +209,82 @@ test('dedupeVideoItems and buildCategoryShelves preserve multiple exact playlist
   assert.equal(tamilShelf.items.length, 1);
   assert.equal(weekendShelf.items.length, 1);
 });
+
+test('mergeStage3PlayLink and dedupeVideoItems attach playable MP4 URLs in-place via detailPageUrl without duplicating cards', () => {
+  const catalogCard = makeVideo({
+    id: 'cat-film-1',
+    title: 'Mountain Documentary',
+    streamUrl: 'https://site.org/watch/mountain-doc',
+    detailPageUrl: 'https://site.org/watch/mountain-doc',
+    sourceKind: 'catalog',
+    thumbnail: 'https://cdn.site.org/mountain.jpg',
+    previewVideoUrl: 'https://cdn.site.org/mountain-preview.mp4',
+    siteCategory: 'Nature',
+    siteCategories: ['Nature', '4K Wildlife'],
+    sourceId: 's1',
+    sourceName: 'Site One',
+  });
+  const bestStream = makeVideo({
+    id: 'resolved-999',
+    title: 'Mountain 1080p',
+    streamUrl: 'https://cdn.site.org/mountain_1080p.mp4',
+    sourceKind: 'download',
+    playMode: 'direct',
+    resolution: '1080p',
+  });
+  const altVariant = makeVideo({
+    id: 'resolved-720',
+    title: 'Mountain 720p',
+    streamUrl: 'https://cdn.site.org/mountain_720p.mp4',
+    sourceKind: 'download',
+    playMode: 'direct',
+    resolution: '720p',
+  });
+
+  const merged = mergeStage3PlayLink([catalogCard], catalogCard, bestStream, [bestStream, altVariant]);
+  assert.equal(merged.attached, true);
+  assert.equal(merged.updated.length, 1);
+
+  const attached = merged.updated[0];
+  assert.equal(attached.id, 'cat-film-1');
+  assert.equal(attached.streamUrl, 'https://cdn.site.org/mountain_1080p.mp4');
+  assert.equal(attached.detailPageUrl, 'https://site.org/watch/mountain-doc');
+  assert.equal(attached.playLinkAttached, true);
+  assert.equal(attached.sourceKind, 'download');
+  assert.equal(attached.thumbnail, 'https://cdn.site.org/mountain.jpg');
+  assert.equal(attached.previewVideoUrl, 'https://cdn.site.org/mountain-preview.mp4');
+  assert.deepEqual(attached.siteCategories, ['Nature', '4K Wildlife']);
+  assert.equal(attached.qualityVariants?.length, 2);
+
+  // If no playable stream found, leave original catalog card untouched
+  const failed = mergeStage3PlayLink([catalogCard], catalogCard, null, []);
+  assert.equal(failed.attached, false);
+  assert.equal(failed.updated.length, 1);
+  assert.equal(failed.updated[0].sourceKind, 'catalog');
+});
+
+test('planCatalogItemsToResolve picks unresolved items round-robin across categories and computeLibraryStats tallies accurately', () => {
+  const items: MediaItem[] = [
+    makeVideo({ id: 'a1', sourceId: 's1', sourceKind: 'catalog', siteCategory: 'Action', streamUrl: 'https://site.org/w/a1', detailPageUrl: 'https://site.org/w/a1', thumbnail: 'https://site.org/t/a1.jpg' }),
+    makeVideo({ id: 'a2', sourceId: 's1', sourceKind: 'catalog', siteCategory: 'Action', streamUrl: 'https://site.org/w/a2', detailPageUrl: 'https://site.org/w/a2', thumbnail: 'https://site.org/t/a2.jpg', previewVideoUrl: 'https://site.org/p/a2.mp4' }),
+    makeVideo({ id: 'c1', sourceId: 's1', sourceKind: 'catalog', siteCategory: 'Comedy', streamUrl: 'https://site.org/w/c1', detailPageUrl: 'https://site.org/w/c1' }),
+    makeVideo({ id: 'd1', sourceId: 's1', sourceKind: 'stream', playLinkAttached: true, siteCategory: 'Drama', streamUrl: 'https://cdn.site.org/d1.mp4', thumbnail: 'https://site.org/t/d1.jpg' }),
+    makeVideo({ id: 'other', sourceId: 's2', sourceKind: 'catalog', siteCategory: 'Other', streamUrl: 'https://other.org/w/1' }),
+  ];
+
+  const planned = planCatalogItemsToResolve(items, 's1', 3);
+  assert.deepEqual(
+    planned.map((i) => i.id),
+    ['a1', 'c1', 'a2']
+  );
+
+  const stats = computeLibraryStats(items, 's1');
+  assert.equal(stats.totalTitles, 4);
+  assert.equal(stats.withThumbnails, 3);
+  assert.equal(stats.withPreviews, 2); // a2 (explicit previewVideoUrl) + d1 (direct mp4 stream)
+  assert.equal(stats.playLinksAttached, 1);
+  assert.equal(stats.catalogPending, 3);
+});
+
 
 

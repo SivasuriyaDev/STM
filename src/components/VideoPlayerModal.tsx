@@ -1,4 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import Hls from 'hls.js';
+import shaka from 'shaka-player';
 import {
   Play,
   Pause,
@@ -19,9 +21,37 @@ import {
   Smartphone,
   Monitor,
   RefreshCw,
+  Loader2,
+  AlertTriangle,
+  KeyRound,
+  ShieldCheck,
 } from 'lucide-react';
-import { MediaItem, VpnConfig, VpnLocation } from '../types/index.ts';
+import { DrmConfig, DrmSystemType, MediaItem, VpnConfig, VpnLocation } from '../types/index.ts';
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
+import {
+  buildDrmLicenseProxyUrl,
+  buildMediaProxyUrl,
+  canUseDrmLicenseProxy,
+  canUseMediaProxy,
+} from '../utils/apiClient.ts';
+import {
+  collectPlayableFallbackCandidates,
+  isExternalEmbedItem,
+  isHlsStreamUrl,
+  isUnplayablePageItem,
+} from '../utils/playbackRecovery.ts';
+import {
+  DeviceDrmCapabilities,
+  buildShakaDrmConfiguration,
+  detectDeviceDrmCapabilities,
+  formatClearKeysToText,
+  getDrmBadgeLabel,
+  hasDrmConfiguration,
+  isDashStreamUrl,
+  parseClearKeyInput,
+  sanitizeDrmConfig,
+  shouldUseShakaEngine,
+} from '../utils/drmSupport.ts';
 import {
   OrientationMode,
   PREFERRED_QUALITY_STORAGE_KEY,
@@ -34,11 +64,16 @@ import {
   selectInitialQualityOption,
 } from '../utils/playerOptions.ts';
 
+let shakaPolyfillsInstalled = false;
+
 interface VideoPlayerModalProps {
   media: MediaItem | null;
   onClose: () => void;
   playlist: MediaItem[];
   onSelectFromPlaylist: (item: MediaItem) => void;
+  onRefreshMedia?: (item: MediaItem) => Promise<MediaItem | null>;
+  onUpdateMediaDrm?: (itemId: string, drm?: DrmConfig) => void;
+  isResolving?: boolean;
   vpnConfig: VpnConfig;
   vpnLocation: VpnLocation;
 }
@@ -48,18 +83,27 @@ type OrientationApi = ScreenOrientation & {
   unlock?: () => void;
 };
 
+type PlaybackStatus = 'idle' | 'loading' | 'ready' | 'retrying' | 'error';
+
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   media,
   onClose,
   playlist,
   onSelectFromPlaylist,
+  onRefreshMedia,
+  onUpdateMediaDrm,
+  isResolving = false,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const shakaRef = useRef<shaka.Player | null>(null);
+  const shakaDestroyPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const containerRef = useRef<HTMLDivElement>(null);
   const qualityMenuRef = useRef<HTMLDivElement>(null);
   const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSeekRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
+  const hlsMediaRecoveryCountRef = useRef(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
@@ -73,6 +117,30 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [showQueue, setShowQueue] = useState(false);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+
+  // Automatic playback recovery state (direct -> media proxy -> mirror candidates -> re-resolve)
+  const [candidateIdx, setCandidateIdx] = useState(0);
+  const [useProxy, setUseProxy] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
+  const [playbackErrorMsg, setPlaybackErrorMsg] = useState<string | null>(null);
+  const [isRefreshingLink, setIsRefreshingLink] = useState(false);
+
+  // DRM configuration & browser EME capability state
+  const [localDrm, setLocalDrm] = useState<DrmConfig | undefined>(() => sanitizeDrmConfig(media?.drm));
+  const localDrmKey = useMemo(() => JSON.stringify(localDrm || null), [localDrm]);
+  const localDrmRef = useRef<DrmConfig | undefined>(localDrm);
+  localDrmRef.current = localDrm;
+  const [showDrmPanel, setShowDrmPanel] = useState(false);
+  const [drmCaps, setDrmCaps] = useState<DeviceDrmCapabilities | null>(null);
+  const [drmSystemInput, setDrmSystemInput] = useState<DrmSystemType>(media?.drm?.system || 'auto');
+  const [drmLicenseInput, setDrmLicenseInput] = useState(media?.drm?.licenseUrl || '');
+  const [drmCertInput, setDrmCertInput] = useState(media?.drm?.certificateUrl || '');
+  const [drmClearKeyInput, setDrmClearKeyInput] = useState(formatClearKeysToText(media?.drm?.clearKeys));
+  const [drmHeaderNameInput, setDrmHeaderNameInput] = useState('');
+  const [drmHeaderValueInput, setDrmHeaderValueInput] = useState('');
+  const [drmProxyToggle, setDrmProxyToggle] = useState(Boolean(media?.drm?.useLicenseProxy));
+  const [drmFormError, setDrmFormError] = useState<string | null>(null);
 
   // Quality preference persisted safely (up to 4K UHD)
   const [preferredQuality, setPreferredQuality] = useState<QualityTier>(() => {
@@ -94,7 +162,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     const baseTitle = media.title.toLowerCase().replace(/\b(?:4k|uhd|2160p|2k|qhd|1440p|fhd|1080p|720p|480p|360p|hd|sd)\b/g, '').trim();
     const matchingAlternates = baseTitle.length >= 4
       ? playlist.filter((p) => {
-          if (p.id === media.id || p.mediaType !== 'video' || p.playMode === 'external') return false;
+          if (p.id === media.id || p.mediaType !== 'video' || p.playMode === 'external' || p.format === 'page') return false;
           const pBase = p.title.toLowerCase().replace(/\b(?:4k|uhd|2160p|2k|qhd|1440p|fhd|1080p|720p|480p|360p|hd|sd)\b/g, '').trim();
           return pBase === baseTitle;
         })
@@ -104,20 +172,57 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const [selectedQualityTier, setSelectedQualityTier] = useState<QualityTier>('auto');
 
-  // Re-evaluate initial quality selection whenever media changes
+  const isPageCard = isUnplayablePageItem(media);
+  const isExternalPlayer = isExternalEmbedItem(media);
+
+  // Re-evaluate initial quality & recovery state whenever media or resolved stream URL changes
   useEffect(() => {
-    if (!media || media.mediaType !== 'video') return;
-    const initial = selectInitialQualityOption(qualityOptions, preferredQuality);
-    setSelectedQualityTier(initial.tier);
+    if (!media) return;
+    if (media.mediaType === 'video') {
+      const initial = selectInitialQualityOption(qualityOptions, preferredQuality);
+      setSelectedQualityTier(initial.tier);
+    }
     setCurrentTime(0);
     setDuration(media.duration || 0);
+    setIsPlaying(false);
     setHasStartedPlayback(false);
     setShowQualityMenu(false);
     setOrientationMode('auto');
     setRotationDeg(0);
     setOrientationNotice(null);
+    setCandidateIdx(0);
+    setUseProxy(false);
+    setPlaybackErrorMsg(null);
+    setPlaybackStatus(isUnplayablePageItem(media) || isExternalEmbedItem(media) ? 'idle' : 'loading');
+    const cleanDrm = sanitizeDrmConfig(media.drm);
+    const nextDrmKey = JSON.stringify(cleanDrm || null);
+    setLocalDrm((prev) => (JSON.stringify(prev || null) === nextDrmKey ? prev : cleanDrm));
+    setShowDrmPanel(false);
+    setDrmSystemInput(cleanDrm?.system || (cleanDrm?.clearKeys ? 'clearkey' : 'auto'));
+    setDrmLicenseInput(cleanDrm?.licenseUrl || '');
+    setDrmCertInput(cleanDrm?.certificateUrl || '');
+    setDrmClearKeyInput(formatClearKeysToText(cleanDrm?.clearKeys));
+    const firstHeader = cleanDrm?.headers ? Object.entries(cleanDrm.headers)[0] : undefined;
+    setDrmHeaderNameInput(firstHeader?.[0] || '');
+    setDrmHeaderValueInput(firstHeader?.[1] || '');
+    setDrmProxyToggle(Boolean(cleanDrm?.useLicenseProxy));
+    setDrmFormError(null);
+    hlsMediaRecoveryCountRef.current = 0;
     pendingSeekRef.current = null;
-  }, [media?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [media?.id, media?.streamUrl, media?.format, media?.playLinkAttached, media?.drm]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Probe real EME DRM capabilities once when modal mounts
+  useEffect(() => {
+    let active = true;
+    detectDeviceDrmCapabilities()
+      .then((caps) => {
+        if (active) setDrmCaps(caps);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const activeQualityOption = useMemo<ResolvedQualityOption | undefined>(() => {
     if (qualityOptions.length === 0) return undefined;
@@ -126,13 +231,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return selectInitialQualityOption(qualityOptions, preferredQuality);
   }, [qualityOptions, selectedQualityTier, preferredQuality]);
 
+  const playableCandidates = useMemo(
+    () => collectPlayableFallbackCandidates(media, activeQualityOption?.streamUrl, playlist),
+    [media, activeQualityOption?.streamUrl, playlist]
+  );
+
+  const activeCandidate = playableCandidates[candidateIdx];
+  const rawCandidateUrl = activeCandidate?.url || '';
+  const isHlsStream = Boolean(activeCandidate && isHlsStreamUrl(activeCandidate.url, activeCandidate.format));
+  const isDashStream = Boolean(activeCandidate && isDashStreamUrl(activeCandidate.url, activeCandidate.format));
+  const useShakaEngine = Boolean(
+    activeCandidate && shouldUseShakaEngine(activeCandidate.url, activeCandidate.format, localDrm)
+  );
+  const drmBadgeText = getDrmBadgeLabel(localDrm);
+
   const activeStreamUrl = useMemo(() => {
-    if (!media) return '';
-    if (media.mediaType === 'video' && activeQualityOption?.streamUrl) {
-      return getSafeMediaUrl(activeQualityOption.streamUrl);
+    if (!media || !rawCandidateUrl) return '';
+    if (useProxy && canUseMediaProxy() && !useShakaEngine) {
+      return buildMediaProxyUrl(rawCandidateUrl, media.sourceUrl || media.detailPageUrl);
     }
-    return getSafeMediaUrl(media.streamUrl);
-  }, [media, activeQualityOption]);
+    return rawCandidateUrl;
+  }, [media, rawCandidateUrl, useProxy, useShakaEngine]);
 
   const getActiveMediaEl = (): HTMLMediaElement | null =>
     media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
@@ -142,6 +261,33 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setTimeout(() => setOrientationNotice((prev) => (prev === text ? null : prev)), 2200);
   }, []);
 
+  const triggerPlaybackRecovery = useCallback(
+    (reason: string) => {
+      if (!useProxy && canUseMediaProxy() && rawCandidateUrl) {
+        setUseProxy(true);
+        setPlaybackStatus('retrying');
+        setPlaybackErrorMsg(null);
+        flashOrientationNotice('Retrying via secure media proxy...');
+        return;
+      }
+      if (candidateIdx + 1 < playableCandidates.length) {
+        setCandidateIdx((idx) => idx + 1);
+        setUseProxy(false);
+        hlsMediaRecoveryCountRef.current = 0;
+        setPlaybackStatus('retrying');
+        setPlaybackErrorMsg(null);
+        flashOrientationNotice(`Switching to alternate stream (${candidateIdx + 2}/${playableCandidates.length})`);
+        return;
+      }
+      setIsPlaying(false);
+      setOrientationNotice(null);
+      setPlaybackStatus('error');
+      setPlaybackErrorMsg(reason);
+    },
+    [useProxy, rawCandidateUrl, candidateIdx, playableCandidates.length, flashOrientationNotice]
+  );
+  const triggerPlaybackRecoveryRef = useRef(triggerPlaybackRecovery);
+  triggerPlaybackRecoveryRef.current = triggerPlaybackRecovery;
   const unlockNativeOrientation = useCallback(() => {
     try {
       const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as OrientationApi | undefined;
@@ -177,13 +323,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       if (nativeLocked) {
         flashOrientationNotice(`Locked to ${mode === 'landscape' ? 'Landscape' : 'Portrait'}`);
       } else {
-        // Clean CSS orientation fallback when native lock isn't permitted (desktop/iOS/iframe)
         const isCurrentlyLandscape = typeof window !== 'undefined' ? window.innerWidth >= window.innerHeight : true;
         if (mode === 'landscape') {
           setRotationDeg(isCurrentlyLandscape ? 0 : 90);
           flashOrientationNotice(isCurrentlyLandscape ? 'Landscape fit' : 'Rotated to Landscape');
         } else {
-          setRotationDeg(isCurrentlyLandscape ? 0 : 0);
+          setRotationDeg(0);
           flashOrientationNotice('Portrait fit');
         }
       }
@@ -218,12 +363,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     const targetUrl = getSafeMediaUrl(opt.streamUrl);
     if (!targetUrl) return;
 
-    if (currentEl && targetUrl !== activeStreamUrl) {
+    if (currentEl && targetUrl !== rawCandidateUrl) {
       pendingSeekRef.current = {
         time: currentEl.currentTime || 0,
         resumePlay: !currentEl.paused,
       };
     }
+    setCandidateIdx(0);
+    setUseProxy(false);
+    setPlaybackErrorMsg(null);
+    setPlaybackStatus('loading');
     setSelectedQualityTier(opt.tier);
     flashOrientationNotice(`Quality: ${opt.shortLabel}`);
   };
@@ -236,21 +385,263 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   }, [playbackRate, media]);
 
-  // Restore play state & seek time seamlessly after quality switch
+  // Attach Shaka Player (DASH + Widevine/PlayReady/ClearKey/FairPlay DRM), HLS.js, or direct HTML5 stream cleanly
   useEffect(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    if (shakaRef.current) {
+      void shakaRef.current.destroy().catch(() => {});
+      shakaRef.current = null;
+    }
+
     const el = videoRef.current;
-    if (!media || media.mediaType !== 'video' || !el || !activeStreamUrl) return;
-    if (pendingSeekRef.current) {
-      // Wait for loadedmetadata handler to restore time & resume
+    if (!media || media.mediaType !== 'video' || isPageCard || isExternalPlayer || !el || !rawCandidateUrl) {
       return;
     }
-    el.play()
-      .then(() => {
-        setIsPlaying(true);
-        setHasStartedPlayback(true);
-      })
-      .catch(() => setIsPlaying(false));
-  }, [activeStreamUrl, media]);
+
+    setPlaybackStatus((prev) => (prev === 'retrying' ? 'retrying' : 'loading'));
+    setPlaybackErrorMsg(null);
+    hlsMediaRecoveryCountRef.current = 0;
+
+    if (useShakaEngine) {
+      if (!shakaPolyfillsInstalled) {
+        shaka.polyfill.installAll();
+        shakaPolyfillsInstalled = true;
+      }
+
+      if (!shaka.Player.isBrowserSupported()) {
+        triggerPlaybackRecoveryRef.current('DASH / DRM playback (EME/MSE) is not supported in this browser.');
+        return;
+      }
+
+      let cancelled = false;
+      let handledError = false;
+      const shakaPlayer = new shaka.Player();
+      shakaRef.current = shakaPlayer;
+
+      const activeDrm = localDrmRef.current;
+      const refUrl = media.sourceUrl || media.detailPageUrl || rawCandidateUrl;
+      const shouldProxyMedia = useProxy && canUseMediaProxy();
+      const shouldProxyLicense = Boolean(activeDrm?.useLicenseProxy || useProxy) && canUseDrmLicenseProxy();
+
+      const drmCfg = buildShakaDrmConfiguration(activeDrm, (licUrl) =>
+        shouldProxyLicense ? buildDrmLicenseProxyUrl(licUrl, refUrl) : licUrl
+      );
+
+      const shakaRetryParams = {
+        maxAttempts: 2,
+        baseDelay: 400,
+        backoffFactor: 1.5,
+        timeout: 8000,
+      };
+
+      shakaPlayer.configure({
+        drm: {
+          ...drmCfg,
+          retryParameters: shakaRetryParams,
+        },
+        manifest: {
+          retryParameters: shakaRetryParams,
+        },
+        streaming: {
+          bufferingGoal: 24,
+          rebufferingGoal: 4,
+          retryParameters: shakaRetryParams,
+        },
+      });
+
+      const netEngine = shakaPlayer.getNetworkingEngine();
+      if (netEngine) {
+        netEngine.registerRequestFilter((type, request) => {
+          if (
+            type === shaka.net.NetworkingEngine.RequestType.MANIFEST ||
+            type === shaka.net.NetworkingEngine.RequestType.SEGMENT
+          ) {
+            if (shouldProxyMedia) {
+              request.uris = request.uris.map((u) =>
+                u.startsWith('/api/') || u.includes('/api/media-proxy') ? u : buildMediaProxyUrl(u, refUrl)
+              );
+            }
+            return;
+          }
+
+          if (type === shaka.net.NetworkingEngine.RequestType.LICENSE) {
+            if (activeDrm?.headers) {
+              request.headers = {
+                ...request.headers,
+                ...activeDrm.headers,
+              };
+            }
+            if (shouldProxyLicense) {
+              request.uris = request.uris.map((u) =>
+                u.startsWith('/api/') || u.includes('/api/drm-license-proxy')
+                  ? u
+                  : buildDrmLicenseProxyUrl(u, refUrl)
+              );
+            }
+          }
+        });
+      }
+
+      const formatShakaError = (detail: { code?: number; message?: string } | undefined): string => {
+        const code = Number(detail?.code || 0);
+        if (code === 6001) return 'DRM key system (Widevine / PlayReady / ClearKey) is unavailable on this browser or device.';
+        if (code === 6007 || code === 6008) return 'DRM license request failed or was rejected by the license server.';
+        if (code === 6012) return 'DRM license has expired for this stream.';
+        if (code === 6014) return 'This encrypted stream requires a DRM license URL or ClearKey key.';
+        if (code >= 6000 && code < 7000) return 'DRM decryption failed. Check the DRM system, license URL, or ClearKey key.';
+        if (code >= 1000 && code < 2000) return 'DASH/DRM manifest or segments could not be loaded (network or CORS blocked).';
+        return detail?.message || 'Unable to play DASH / DRM stream.';
+      };
+
+      const failOnce = (detail: { code?: number; message?: string } | undefined) => {
+        if (cancelled || handledError) return;
+        handledError = true;
+        triggerPlaybackRecoveryRef.current(formatShakaError(detail));
+      };
+
+      const onShakaError = (evt: Event) => {
+        if (cancelled) return;
+        const customEvt = evt as Event & { detail?: { code?: number; message?: string; severity?: number } };
+        if (customEvt?.detail?.severity === 1) return; // Recoverable warning
+        failOnce(customEvt?.detail);
+      };
+
+      shakaPlayer.addEventListener('error', onShakaError);
+
+      (async () => {
+        try {
+          await shakaDestroyPromiseRef.current;
+          if (cancelled || !el.isConnected) return;
+          await shakaPlayer.attach(el);
+          if (cancelled) return;
+          await shakaPlayer.load(rawCandidateUrl);
+          if (cancelled) return;
+
+          setPlaybackStatus('ready');
+          if (pendingSeekRef.current) {
+            const { time, resumePlay } = pendingSeekRef.current;
+            pendingSeekRef.current = null;
+            try {
+              el.currentTime = time;
+            } catch {}
+            if (resumePlay) {
+              el.play().then(() => {
+                setIsPlaying(true);
+                setHasStartedPlayback(true);
+              }).catch(() => setIsPlaying(false));
+            }
+            return;
+          }
+          el.play()
+            .then(() => {
+              setIsPlaying(true);
+              setHasStartedPlayback(true);
+            })
+            .catch(() => setIsPlaying(false));
+        } catch (err: unknown) {
+          failOnce((err as { code?: number; message?: string }) || {});
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+        shakaPlayer.removeEventListener('error', onShakaError);
+        const destroyPromise = shakaPlayer.destroy().catch(() => {});
+        shakaDestroyPromiseRef.current = destroyPromise;
+        if (shakaRef.current === shakaPlayer) shakaRef.current = null;
+      };
+    }
+
+    if (isHlsStream) {
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          emeEnabled: true,
+          maxBufferLength: 30,
+          manifestLoadingTimeOut: 12000,
+          fragLoadingTimeOut: 15000,
+        });
+        hlsRef.current = hls;
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          setPlaybackStatus('ready');
+          if (pendingSeekRef.current) {
+            const { time, resumePlay } = pendingSeekRef.current;
+            pendingSeekRef.current = null;
+            try {
+              el.currentTime = time;
+            } catch {}
+            if (resumePlay) {
+              el.play().then(() => {
+                setIsPlaying(true);
+                setHasStartedPlayback(true);
+              }).catch(() => setIsPlaying(false));
+            }
+            return;
+          }
+          el.play()
+            .then(() => {
+              setIsPlaying(true);
+              setHasStartedPlayback(true);
+            })
+            .catch(() => setIsPlaying(false));
+        });
+
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data?.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRecoveryCountRef.current < 1) {
+            hlsMediaRecoveryCountRef.current += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          hls.destroy();
+          if (hlsRef.current === hls) hlsRef.current = null;
+          triggerPlaybackRecoveryRef.current(
+            data.type === Hls.ErrorTypes.NETWORK_ERROR
+              ? 'HLS manifest or video segments could not be reached.'
+              : 'HLS stream failed to decode in this browser.'
+          );
+        });
+
+        hls.loadSource(activeStreamUrl);
+        hls.attachMedia(el);
+
+        return () => {
+          hls.destroy();
+          if (hlsRef.current === hls) hlsRef.current = null;
+        };
+      }
+
+      if (el.canPlayType('application/vnd.apple.mpegurl')) {
+        el.src = activeStreamUrl;
+        el.load();
+        el.play()
+          .then(() => {
+            setIsPlaying(true);
+            setHasStartedPlayback(true);
+          })
+          .catch(() => setIsPlaying(false));
+        return;
+      }
+
+      triggerPlaybackRecoveryRef.current('HLS playback is not supported in this browser.');
+      return;
+    }
+
+    // Direct progressive video (MP4 / WebM / M4V / MOV / OGV)
+    if (!pendingSeekRef.current) {
+      el.play()
+        .then(() => {
+          setIsPlaying(true);
+          setHasStartedPlayback(true);
+        })
+        .catch(() => setIsPlaying(false));
+    }
+  }, [activeStreamUrl, rawCandidateUrl, isHlsStream, useShakaEngine, localDrmKey, useProxy, isPageCard, isExternalPlayer, media?.id, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Close quality menu on outside click
   useEffect(() => {
@@ -285,14 +676,42 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const safeThumbUrl = getSafeMediaUrl(media.thumbnail);
   const safePosterUrl = getSafeMediaUrl(media.backdrop || media.thumbnail);
-  const safeSourceUrl = getSafeMediaUrl(media.sourceUrl);
+  const safeSourceUrl = getSafeMediaUrl(media.detailPageUrl || media.sourceUrl);
+  const safeExternalPlayerUrl = getSafeMediaUrl(media.streamUrl);
   const isVideo = media.mediaType === 'video';
   const isRotatedSideways = rotationDeg === 90 || rotationDeg === 270;
   const activeQualityBadge = activeQualityOption?.shortLabel || media.qualityLabel || media.resolution || 'Auto';
 
+  const handleManualRetry = () => {
+    setCandidateIdx(0);
+    setUseProxy(false);
+    setPlaybackErrorMsg(null);
+    setPlaybackStatus('loading');
+    setRetryNonce((n) => n + 1);
+  };
+
+  const handleManualRefreshLink = async () => {
+    if (!onRefreshMedia || isRefreshingLink) return;
+    setIsRefreshingLink(true);
+    setPlaybackErrorMsg(null);
+    try {
+      const updated = await onRefreshMedia(media);
+      if (!updated || isUnplayablePageItem(updated)) {
+        setPlaybackStatus('error');
+        setPlaybackErrorMsg('Could not find a direct video stream on that webpage.');
+      } else {
+        setCandidateIdx(0);
+        setUseProxy(false);
+        setRetryNonce((n) => n + 1);
+      }
+    } finally {
+      setIsRefreshingLink(false);
+    }
+  };
+
   const togglePlay = () => {
     const el = getActiveMediaEl();
-    if (!el) return;
+    if (!el || isPageCard || isExternalPlayer) return;
     if (el.paused) {
       el.play()
         .then(() => {
@@ -338,6 +757,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           .catch(() => setIsPlaying(false));
       }
     }
+  };
+
+  const handleVideoElementError = () => {
+    if ((useShakaEngine && shakaRef.current) || (isHlsStream && hlsRef.current)) return; // Handled by Shaka / HLS engine
+    const el = videoRef.current;
+    const errCode = el?.error?.code;
+    const msg =
+      errCode === 4
+        ? 'Video format or stream source is not supported by this browser.'
+        : errCode === 2
+        ? 'Network error while loading the video stream.'
+        : 'Video could not be loaded from the remote server.';
+    triggerPlaybackRecovery(msg);
+  };
+
+  const handleAudioElementError = () => {
+    triggerPlaybackRecovery('Audio stream could not be loaded from the remote server.');
   };
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -392,9 +828,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const handleCopyLink = () => {
-    if (!activeStreamUrl) return;
+    const target = rawCandidateUrl || safeExternalPlayerUrl;
+    if (!target) return;
     navigator.clipboard
-      ?.writeText(activeStreamUrl)
+      ?.writeText(target)
       .then(() => {
         setCopiedLink(true);
         setTimeout(() => setCopiedLink(false), 2000);
@@ -402,7 +839,85 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       .catch(() => setCopiedLink(false));
   };
 
+  const handleApplyDrmSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    setDrmFormError(null);
+
+    let parsedClearKeys: Record<string, string> | undefined;
+    if (drmSystemInput === 'clearkey' && drmClearKeyInput.trim()) {
+      parsedClearKeys = parseClearKeyInput(drmClearKeyInput);
+      if (!parsedClearKeys) {
+        setDrmFormError('Enter ClearKey as kid:key (32-char hex or base64url) or JSON {"kid":"key"}.');
+        return;
+      }
+    }
+
+    if (drmSystemInput !== 'clearkey' && drmLicenseInput.trim() && !getSafeMediaUrl(drmLicenseInput.trim())) {
+      setDrmFormError('Enter a valid https:// or http:// DRM license server URL.');
+      return;
+    }
+
+    if (drmCertInput.trim() && !getSafeMediaUrl(drmCertInput.trim())) {
+      setDrmFormError('Enter a valid https:// or http:// server certificate URL.');
+      return;
+    }
+
+    const headerMap =
+      drmHeaderNameInput.trim() && drmHeaderValueInput.trim()
+        ? { [drmHeaderNameInput.trim()]: drmHeaderValueInput.trim() }
+        : undefined;
+
+    const nextDrm = sanitizeDrmConfig({
+      system: drmSystemInput,
+      licenseUrl: drmSystemInput !== 'clearkey' ? drmLicenseInput.trim() || undefined : undefined,
+      certificateUrl: drmCertInput.trim() || undefined,
+      clearKeys: parsedClearKeys,
+      headers: headerMap,
+      useLicenseProxy: drmProxyToggle,
+      detectedSystems: localDrm?.detectedSystems,
+    });
+
+    setLocalDrm(nextDrm);
+    if (media && onUpdateMediaDrm) {
+      onUpdateMediaDrm(media.id, nextDrm);
+    }
+    setShowDrmPanel(false);
+    setCandidateIdx(0);
+    setUseProxy(false);
+    setPlaybackErrorMsg(null);
+    setPlaybackStatus('loading');
+    setRetryNonce((n) => n + 1);
+    flashOrientationNotice(nextDrm ? 'DRM settings applied' : 'DRM cleared');
+  };
+
+  const handleClearDrmSettings = () => {
+    setDrmSystemInput('auto');
+    setDrmLicenseInput('');
+    setDrmCertInput('');
+    setDrmClearKeyInput('');
+    setDrmHeaderNameInput('');
+    setDrmHeaderValueInput('');
+    setDrmProxyToggle(false);
+    setDrmFormError(null);
+    setLocalDrm(undefined);
+    if (media && onUpdateMediaDrm) {
+      onUpdateMediaDrm(media.id, undefined);
+    }
+    setShowDrmPanel(false);
+    setPlaybackErrorMsg(null);
+    setRetryNonce((n) => n + 1);
+    flashOrientationNotice('DRM settings cleared');
+  };
+
   const handleClose = () => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    if (shakaRef.current) {
+      void shakaRef.current.destroy().catch(() => {});
+      shakaRef.current = null;
+    }
     unlockNativeOrientation();
     onClose();
   };
@@ -418,6 +933,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         ref={containerRef}
         id="player-container"
         className={`relative w-full bg-[#090f1d] sm:rounded-2xl border-0 sm:border border-white/10 shadow-2xl overflow-hidden flex flex-col transition-all duration-200 ${
+          showDrmPanel || showQueue ? 'min-h-[78dvh] sm:min-h-0 ' : ''
+        }${
           orientationMode === 'portrait' && !isFullscreen
             ? 'max-w-[440px] max-h-[96dvh]'
             : 'max-w-6xl max-h-[100dvh] sm:max-h-[94dvh]'
@@ -440,10 +957,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {isVideo && !isPageCard && !isExternalPlayer && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowQueue(false);
+                  setShowDrmPanel((prev) => !prev);
+                }}
+                className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
+                  showDrmPanel || hasDrmConfiguration(localDrm) || isDashStream
+                    ? 'bg-[#1d7bf5] text-white'
+                    : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
+                }`}
+                title="Configure Widevine / PlayReady / ClearKey DRM"
+                aria-label="DRM settings"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{drmBadgeText || 'DRM'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleCopyLink}
-              disabled={!activeStreamUrl}
+              disabled={!rawCandidateUrl && !safeExternalPlayerUrl}
               className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
               title="Copy stream URL"
               aria-label="Copy stream link"
@@ -453,7 +989,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setShowQueue((prev) => !prev)}
+              onClick={() => {
+                setShowDrmPanel(false);
+                setShowQueue((prev) => !prev);
+              }}
               className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
                 showQueue ? 'bg-[#1d7bf5] text-white' : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
               }`}
@@ -482,11 +1021,97 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               : 'min-h-[240px] sm:min-h-[380px] lg:min-h-[460px]'
           }`}
         >
-          {!isVideo ? (
+          {isResolving || isRefreshingLink ? (
+            <div className="flex flex-col items-center justify-center gap-3 p-8 text-center">
+              <Loader2 className="w-9 h-9 text-[#3b9eff] animate-spin" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-white">Finding playable video stream...</p>
+                <p className="text-xs text-slate-400">Checking MP4, HLS (.m3u8), and mirror links safely</p>
+              </div>
+            </div>
+          ) : isExternalPlayer ? (
+            <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
+              {safePosterUrl && (
+                <img
+                  src={safePosterUrl}
+                  alt={media.title}
+                  referrerPolicy="no-referrer"
+                  className="w-48 h-28 object-cover rounded-xl border border-white/10 shadow-lg opacity-85"
+                />
+              )}
+              <div className="space-y-1 max-w-md">
+                <p className="text-sm font-semibold text-white">External Online Player</p>
+                <p className="text-xs text-slate-400">
+                  This video uses an embedded player hosted externally ({media.artistOrCreator || 'external player'}).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {safeExternalPlayerUrl && (
+                  <a
+                    href={safeExternalPlayerUrl}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    className="h-9 px-4 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                  >
+                    Open Player <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+                {onRefreshMedia && safeSourceUrl && (
+                  <button
+                    type="button"
+                    onClick={handleManualRefreshLink}
+                    className="h-9 px-4 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Find Direct Stream
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : isPageCard ? (
+            <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0b1220]">
+              {safePosterUrl && (
+                <img
+                  src={safePosterUrl}
+                  alt={media.title}
+                  referrerPolicy="no-referrer"
+                  className="w-48 h-28 object-cover rounded-xl border border-white/10 shadow-lg opacity-75"
+                />
+              )}
+              <div className="space-y-1 max-w-md">
+                <p className="text-sm font-semibold text-white">Direct stream link not found yet</p>
+                <p className="text-xs text-slate-400">
+                  {playbackErrorMsg || 'This website protects or loads its video URL dynamically via JavaScript.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {onRefreshMedia && (
+                  <button
+                    type="button"
+                    onClick={handleManualRefreshLink}
+                    className="h-9 px-4 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry Find Link
+                  </button>
+                )}
+                {safeSourceUrl && (
+                  <a
+                    href={safeSourceUrl}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    className="h-9 px-4 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                  >
+                    Open Page <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+            </div>
+          ) : !isVideo ? (
             <div className="w-full h-full flex flex-col items-center justify-center p-6 bg-gradient-to-b from-[#0f1829] to-[#070b14] text-center space-y-5">
               {safeThumbUrl ? (
                 <div className={`w-32 h-32 sm:w-44 sm:h-44 rounded-2xl overflow-hidden shadow-2xl border border-white/10 ${isPlaying ? 'animate-pulse' : ''}`}>
-                  <img src={safeThumbUrl} alt={media.title} className="w-full h-full object-cover" />
+                  <img src={safeThumbUrl} alt={media.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                 </div>
               ) : (
                 <div className={`w-32 h-32 sm:w-44 sm:h-44 rounded-2xl bg-[#11192a] border border-white/10 flex items-center justify-center ${isPlaying ? 'animate-pulse' : ''}`}>
@@ -500,34 +1125,50 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               {activeStreamUrl ? (
                 <audio
                   ref={audioRef}
+                  key={`${activeStreamUrl}-${retryNonce}`}
                   src={activeStreamUrl}
                   playsInline
+                  onCanPlay={() => setPlaybackStatus('ready')}
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => setIsPlaying(false)}
                   onTimeUpdate={handleTimeUpdate}
                   onEnded={() => setIsPlaying(false)}
+                  onError={handleAudioElementError}
                 />
               ) : (
                 <p className="text-xs text-amber-300">Stream URL unavailable or blocked.</p>
+              )}
+              {playbackStatus === 'error' && playbackErrorMsg && (
+                <p className="text-xs text-amber-300">{playbackErrorMsg}</p>
               )}
             </div>
           ) : activeStreamUrl ? (
             <>
               <video
                 ref={videoRef}
-                key={activeStreamUrl}
-                src={activeStreamUrl}
+                key={`${media.id}-${useShakaEngine ? 'shaka' : isHlsStream ? 'hls' : activeStreamUrl}-${retryNonce}`}
+                src={isHlsStream || useShakaEngine ? undefined : activeStreamUrl}
                 poster={safePosterUrl || undefined}
                 playsInline
+                preload="metadata"
                 onClick={togglePlay}
+                onLoadStart={() => setPlaybackStatus((prev) => (prev === 'retrying' ? 'retrying' : 'loading'))}
+                onWaiting={() => setPlaybackStatus('loading')}
+                onCanPlay={() => {
+                  setPlaybackStatus('ready');
+                  setPlaybackErrorMsg(null);
+                }}
                 onLoadedMetadata={handleLoadedMetadata}
                 onPlay={() => {
                   setIsPlaying(true);
                   setHasStartedPlayback(true);
+                  setPlaybackStatus('ready');
+                  setPlaybackErrorMsg(null);
                 }}
                 onPause={() => setIsPlaying(false)}
                 onTimeUpdate={handleTimeUpdate}
                 onEnded={() => setIsPlaying(false)}
+                onError={handleVideoElementError}
                 style={{
                   transform:
                     rotationDeg !== 0
@@ -537,8 +1178,94 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 className="w-full h-full max-h-[64vh] object-contain cursor-pointer transition-transform duration-300"
               />
 
+              {/* Loading / Proxy-Recovery Indicator */}
+              {(playbackStatus === 'loading' || playbackStatus === 'retrying') && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45">
+                  <div className="px-4 py-2.5 rounded-xl bg-[#090f1d]/90 border border-white/10 flex items-center gap-2.5 text-xs font-medium text-white">
+                    <Loader2 className="w-4 h-4 text-[#3b9eff] animate-spin" />
+                    <span>
+                      {playbackStatus === 'retrying'
+                        ? 'Reconnecting via proxy / mirror...'
+                        : 'Loading video stream...'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Honest Error Recovery Overlay (never a silent dead black box) */}
+              {playbackStatus === 'error' && (
+                <div
+                  className={`absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-[#070b14]/92 space-y-4 ${
+                    showDrmPanel ? 'sm:pr-96' : showQueue ? 'sm:pr-80' : ''
+                  }`}
+                >
+                  <div className="w-11 h-11 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
+                    <AlertTriangle className="w-5 h-5 text-amber-300" />
+                  </div>
+                  <div className="space-y-1 max-w-md">
+                    <p className="text-sm font-semibold text-white">Unable to play this video stream</p>
+                    <p className="text-xs text-slate-400">
+                      {playbackErrorMsg || 'The remote host blocked playback or returned an unsupported stream.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleManualRetry}
+                      className="h-9 px-3.5 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Retry
+                    </button>
+                    {!useProxy && canUseMediaProxy() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUseProxy(true);
+                          setPlaybackStatus('retrying');
+                          setPlaybackErrorMsg(null);
+                        }}
+                        className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-xs font-semibold transition cursor-pointer"
+                      >
+                        Force Proxy
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowQueue(false);
+                        setShowDrmPanel(true);
+                      }}
+                      className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <KeyRound className="w-3.5 h-3.5 text-[#6db5ff]" />
+                      Configure DRM
+                    </button>
+                    {onRefreshMedia && safeSourceUrl && (
+                      <button
+                        type="button"
+                        onClick={handleManualRefreshLink}
+                        className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-xs font-semibold transition cursor-pointer"
+                      >
+                        Re-fetch Link
+                      </button>
+                    )}
+                    {safeSourceUrl && (
+                      <a
+                        href={safeSourceUrl}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                      >
+                        Open Source <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Subtle floating orientation quick-toggle once video starts playing */}
-              {(isPlaying || hasStartedPlayback) && (
+              {(isPlaying || hasStartedPlayback) && playbackStatus !== 'error' && (
                 <div
                   className={`absolute top-3 right-3 z-20 flex items-center gap-1.5 transition-opacity duration-200 ${
                     showControls ? 'opacity-100' : 'opacity-60 hover:opacity-100'
@@ -569,8 +1296,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 </div>
               )}
 
-              {/* Quiet transient feedback toast (Quality / Orientation change) */}
-              {orientationNotice && (
+              {/* Quiet transient feedback toast (Quality / Orientation / Proxy recovery) */}
+              {orientationNotice && playbackStatus !== 'error' && (
                 <div className="pointer-events-none absolute top-3 left-3 z-20 px-3 py-1.5 rounded-lg bg-black/75 backdrop-blur-md border border-white/10 text-xs font-medium text-white">
                   {orientationNotice}
                 </div>
@@ -579,68 +1306,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           ) : (
             <p className="text-xs text-amber-300 p-6">Stream URL unavailable or blocked.</p>
           )}
-
-          {/* Up Next Queue Drawer */}
-          {showQueue && (
-            <div className="absolute right-0 top-0 bottom-0 w-full sm:w-80 bg-[#090f1d]/98 backdrop-blur-md border-l border-white/10 z-30 flex flex-col">
-              <div className="shrink-0 p-3.5 border-b border-white/[0.08] flex items-center justify-between">
-                <h4 className="font-display font-bold text-sm text-white flex items-center gap-2">
-                  <span>Up Next</span>
-                  <span className="text-xs text-slate-400 font-normal tabular-nums">{playlist.length}</span>
-                </h4>
-                <button
-                  type="button"
-                  onClick={() => setShowQueue(false)}
-                  aria-label="Close queue drawer"
-                  className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
-                {playlist.map((item) => {
-                  const thumb = getSafeMediaUrl(item.thumbnail);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectFromPlaylist(item);
-                        setShowQueue(false);
-                      }}
-                      className={`w-full text-left p-2 rounded-xl flex items-center gap-3 transition cursor-pointer ${
-                        item.id === media.id
-                          ? 'bg-[#1d7bf5]/20 border border-[#1d7bf5]/50'
-                          : 'hover:bg-white/[0.05] border border-transparent'
-                      }`}
-                    >
-                      {thumb ? (
-                        <img src={thumb} alt={item.title} className="w-14 h-10 object-cover rounded-lg shrink-0" />
-                      ) : (
-                        <div className="w-14 h-10 rounded-lg shrink-0 bg-[#11192a] flex items-center justify-center">
-                          {item.mediaType === 'audio' ? (
-                            <Music className="w-4 h-4 text-[#6db5ff]" />
-                          ) : (
-                            <Film className="w-4 h-4 text-[#6db5ff]" />
-                          )}
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-white truncate">{item.title}</p>
-                        <p className="text-[11px] text-slate-400 truncate tabular-nums">
-                          {item.durationFormatted} · {item.siteCategory || item.category}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
 
-        {/* Control Bar */}
-        <div className={`shrink-0 p-3 sm:p-4 bg-[#090f1d] border-t border-white/[0.08] transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-90'}`}>
+        {/* Control Bar (only when playing/loading an actual stream) */}
+        {!isPageCard && !isExternalPlayer && (
+          <div className={`shrink-0 p-3 sm:p-4 bg-[#090f1d] border-t border-white/[0.08] transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-90'}`}>
           {/* Seek Bar */}
           <div className="space-y-1">
             <input
@@ -825,13 +1495,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </div>
           </div>
         </div>
+        )}
 
         {/* Clean Unboxed Metadata Footer */}
         <div className="shrink-0 bg-[#070b14] px-3 sm:px-4 py-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="text-slate-200 font-medium">{media.artistOrCreator || media.sourceName || 'Verified Stream'}</span>
             {media.views && <span>· {media.views}</span>}
-            <span>· {media.format.toUpperCase()}</span>
+            <span>· {(activeCandidate?.format || media.format).toUpperCase()}</span>
+            {useShakaEngine && <span>· Shaka EME</span>}
+            {drmBadgeText && <span>· {drmBadgeText}</span>}
+            {useProxy && <span>· Proxied</span>}
             {activeQualityOption && <span>· {activeQualityOption.shortLabel}</span>}
           </div>
 
@@ -846,6 +1520,236 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </a>
           )}
         </div>
+
+        {/* DRM License & Key Configuration Drawer (full modal height, clean sticky footer) */}
+        {showDrmPanel && (
+          <div className="absolute right-0 top-[53px] sm:top-[57px] bottom-0 w-full sm:w-96 bg-[#090f1d] border-l border-white/10 z-40 flex flex-col shadow-2xl">
+            <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
+              <h4 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#6db5ff]" />
+                <span>DRM &amp; License Settings</span>
+              </h4>
+              <button
+                type="button"
+                onClick={() => setShowDrmPanel(false)}
+                aria-label="Close DRM drawer"
+                className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleApplyDrmSettings} className="flex-1 min-h-0 flex flex-col text-xs">
+              <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+                {/* Real EME Hardware/Browser Capability Status */}
+                <div className="p-2.5 rounded-xl bg-[#11192a] border border-white/[0.08] space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Device DRM Engines (EME)</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px] tabular-nums">
+                    <span className={drmCaps?.widevine ? 'text-emerald-300' : 'text-slate-500'}>
+                      Widevine {drmCaps?.widevine ? (drmCaps.widevineHardware ? 'L1' : 'L3') : 'Off'}
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span className={drmCaps?.playready ? 'text-emerald-300' : 'text-slate-500'}>
+                      PlayReady {drmCaps?.playready ? 'On' : 'Off'}
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span className={drmCaps?.clearkey ? 'text-emerald-300' : 'text-slate-500'}>
+                      ClearKey {drmCaps?.clearkey ? 'On' : 'Off'}
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span className={drmCaps?.fairplay ? 'text-emerald-300' : 'text-slate-500'}>
+                      FairPlay {drmCaps?.fairplay ? 'On' : 'Off'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="drm-system-select" className="block text-[11px] font-semibold text-slate-300">
+                    DRM Key System
+                  </label>
+                  <select
+                    id="drm-system-select"
+                    value={drmSystemInput}
+                    onChange={(e) => setDrmSystemInput(e.target.value as DrmSystemType)}
+                    className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white focus:outline-none focus:border-[#1d7bf5]"
+                  >
+                    <option value="auto">Auto (Widevine / PlayReady)</option>
+                    <option value="widevine">Widevine (com.widevine.alpha)</option>
+                    <option value="playready">PlayReady (com.microsoft.playready)</option>
+                    <option value="clearkey">ClearKey (org.w3.clearkey)</option>
+                    <option value="fairplay">FairPlay (com.apple.fps.1_0)</option>
+                  </select>
+                </div>
+
+                {drmSystemInput === 'clearkey' ? (
+                  <div className="space-y-1">
+                    <label htmlFor="drm-clearkey-input" className="block text-[11px] font-semibold text-slate-300">
+                      ClearKey Keys (keyId:key)
+                    </label>
+                    <textarea
+                      id="drm-clearkey-input"
+                      rows={3}
+                      value={drmClearKeyInput}
+                      onChange={(e) => setDrmClearKeyInput(e.target.value)}
+                      placeholder={'eb676abbcb345e96bbcf616630f1a3da:100b6c20940f779a4589152b57d2dacb\n(or JSON {"kid":"key"})'}
+                      className="w-full rounded-lg bg-[#070b14] border border-white/15 p-2.5 text-xs text-white placeholder:text-slate-500 font-mono focus:outline-none focus:border-[#1d7bf5]"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-1">
+                      <label htmlFor="drm-license-url" className="block text-[11px] font-semibold text-slate-300">
+                        License Server URL
+                      </label>
+                      <input
+                        id="drm-license-url"
+                        type="url"
+                        value={drmLicenseInput}
+                        onChange={(e) => setDrmLicenseInput(e.target.value)}
+                        placeholder="https://license.example.com/widevine"
+                        className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="drm-cert-url" className="block text-[11px] font-semibold text-slate-300">
+                        Server Certificate URL (optional)
+                      </label>
+                      <input
+                        id="drm-cert-url"
+                        type="url"
+                        value={drmCertInput}
+                        onChange={(e) => setDrmCertInput(e.target.value)}
+                        placeholder="https://license.example.com/cert.bin"
+                        className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label htmlFor="drm-hdr-name" className="block text-[11px] font-semibold text-slate-300">
+                          Header Name (opt)
+                        </label>
+                        <input
+                          id="drm-hdr-name"
+                          type="text"
+                          value={drmHeaderNameInput}
+                          onChange={(e) => setDrmHeaderNameInput(e.target.value)}
+                          placeholder="Authorization"
+                          className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="drm-hdr-val" className="block text-[11px] font-semibold text-slate-300">
+                          Header Value (opt)
+                        </label>
+                        <input
+                          id="drm-hdr-val"
+                          type="password"
+                          value={drmHeaderValueInput}
+                          onChange={(e) => setDrmHeaderValueInput(e.target.value)}
+                          placeholder="Bearer ..."
+                          className="w-full h-9 rounded-lg bg-[#070b14] border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#1d7bf5]"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2 pt-1 text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={drmProxyToggle}
+                        onChange={(e) => setDrmProxyToggle(e.target.checked)}
+                        className="rounded border-white/20 bg-[#070b14] accent-[#1d7bf5]"
+                      />
+                      <span>Route license challenge via secure server proxy</span>
+                    </label>
+                  </>
+                )}
+
+                {drmFormError && (
+                  <p className="text-[11px] text-amber-300">{drmFormError}</p>
+                )}
+              </div>
+
+              <div className="shrink-0 p-3.5 border-t border-white/[0.08] bg-[#070b14] flex items-center gap-2">
+                <button
+                  type="submit"
+                  className="flex-1 h-9 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold transition cursor-pointer"
+                >
+                  Apply &amp; Play
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearDrmSettings}
+                  className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-slate-200 text-xs font-medium transition cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* Up Next Queue Drawer */}
+        {showQueue && (
+          <div className="absolute right-0 top-[53px] sm:top-[57px] bottom-0 w-full sm:w-80 bg-[#090f1d] border-l border-white/10 z-40 flex flex-col shadow-2xl">
+            <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
+              <h4 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                <span>Up Next</span>
+                <span className="text-xs text-slate-400 font-normal tabular-nums">{playlist.length}</span>
+              </h4>
+              <button
+                type="button"
+                onClick={() => setShowQueue(false)}
+                aria-label="Close queue drawer"
+                className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+              {playlist.map((item) => {
+                const thumb = getSafeMediaUrl(item.thumbnail);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onSelectFromPlaylist(item);
+                      setShowQueue(false);
+                    }}
+                    className={`w-full text-left p-2 rounded-xl flex items-center gap-3 transition cursor-pointer ${
+                      item.id === media.id
+                        ? 'bg-[#1d7bf5]/20 border border-[#1d7bf5]/50'
+                        : 'hover:bg-white/[0.05] border border-transparent'
+                    }`}
+                  >
+                    {thumb ? (
+                      <img src={thumb} alt={item.title} referrerPolicy="no-referrer" className="w-14 h-10 object-cover rounded-lg shrink-0" />
+                    ) : (
+                      <div className="w-14 h-10 rounded-lg shrink-0 bg-[#11192a] flex items-center justify-center">
+                        {item.mediaType === 'audio' ? (
+                          <Music className="w-4 h-4 text-[#6db5ff]" />
+                        ) : (
+                          <Film className="w-4 h-4 text-[#6db5ff]" />
+                        )}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white truncate">{item.title}</p>
+                      <p className="text-[11px] text-slate-400 truncate tabular-nums">
+                        {item.durationFormatted} · {item.siteCategory || item.category}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1,5 +1,6 @@
-import { MediaItem, MediaCategory, SiteCategory } from '../types/index.ts';
+import { MediaItem, MediaCategory, SiteCategory, DrmConfig } from '../types/index.ts';
 import { categorizeMedia } from '../services/mediaCategorizer.ts';
+import { extractDrmHintsFromText, sanitizeDrmConfig } from '../utils/drmSupport.ts';
 
 export interface ExtractedMediaRaw {
   streamUrl: string;
@@ -22,6 +23,7 @@ export interface ExtractedMediaRaw {
   siteCategoryUrl?: string;
   sourceKind?: 'stream' | 'download' | 'jsonld' | 'script' | 'online-player' | 'catalog';
   playMode?: 'direct' | 'external';
+  drm?: DrmConfig;
 }
 
 export interface ExtractMediaOptions {
@@ -260,9 +262,13 @@ function extractCardPreviewVideoUrl(
 const NON_HTML_EXT_RE = /\.(?:css|js|mjs|cjs|json|xml|rss|atom|png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff|pdf|zip|rar|7z|tar|gz|bz2|xz|woff2?|ttf|eot|otf|exe|dmg|apk|msi|iso|srt|vtt|ass|doc|docx|xls|xlsx|ppt|pptx|txt|csv)(?:[?#]|$)/i;
 const SKIP_PATH_RE = /(?:^|\/)(?:wp-admin|wp-includes|wp-json|xmlrpc\.php|feed|comments|login|logout|signin|signout|signup|register|auth|account|cart|checkout|privacy|terms|cookie|contact|faq|cdn-cgi|mailto:|tel:|javascript:)(?:\/|$|\?)/i;
 const MEDIA_PAGE_HINT_RE = /\b(?:video|videos|watch|movie|movies|film|films|media|download|downloads|dl|get|fetch|file|files|mirror|mirrors|stream|streams|audio|music|track|tracks|song|songs|album|podcast|trailer|trailers|episode|episodes|clip|clips|short|shorts|gallery|details|archive|archives|cinema|series|show|shows|play|player|reel|reels|tv|mv|mp4|mkv|webm|1080p|720p|480p|4k|uhd|full-movie|direct)\b/i;
-const DOWNLOAD_LINK_HINT_RE = /(?:download|direct\s*link|mirror|\bmp4\b|\bmkv\b|\bwebm\b|\bmov\b|\bm3u8\b|\b1080p\b|\b720p\b|\b480p\b|\b4k\b|\/dl(?:\/|\?|$)|\/download(?:\/|\?|$)|[?&](?:dl|download|file|video|media|get)=)/i;
-const PAGINATION_URL_RE = /(?:[?&](?:page|p|pg|paged|start|offset)=\d+|\/page\/\d+(?:\/|$)|\/p\/\d+(?:\/|$))/i;
-const PAGINATION_TEXT_RE = /^(?:next|next\s*page|older|older\s*posts|load\s*more|more\s*videos|more|»|›|>|→|\d{1,4})$/i;
+const DOWNLOAD_LINK_HINT_RE = /(?:download|direct\s*link|mirror|\bmp4\b|\bmkv\b|\bwebm\b|\bmov\b|\bm3u8\b|\/dl(?:\/|\?|$)|\/download(?:\/|\?|$)|[?&](?:dl|download|file|video|media|get)=)/i;
+const PAGINATION_URL_RE = /(?:[?&](?:page|p|pg|paged|page_?num|page_?no|pno|cur_?page|start|offset|from|pn|show)=\d+|\/(?:page|pages|pg|p)[/-]?\d+(?:\/|\.html?)?(?:$|\?)|\/index[-_]?\d+\.html?(?:$|\?)|[-_]page[-_]?\d+(?:\/|\.html?)?(?:$|\?))/i;
+const PAGINATION_TEXT_RE = /^(?:(?:go\s+to\s+)?page\s*\d+(?:\s*(?:of|\/)\s*\d+)?|pg\.?\s*\d+|\d+\s*(?:of|\/)\s*\d+|(?:next|prev|previous)(?:\s+(?:page|posts|entries|videos|items|playlist|»|›|>))?|(?:older|newer)(?:\s+(?:posts|entries|videos|items|pages?))?|first(?:\s+page)?|last(?:\s+page)?|(?:load|show|view)\s+more(?:\s+(?:videos|items|posts|results))?|more\s+(?:videos|items|posts)|«\s*(?:prev|previous|older)?|(?:next|older|newer|\d+)\s*»|[«»‹›<>→←]+|\d{1,4})$/i;
+const PAGINATION_SUFFIX_TEXT_RE = /(?:^|[\s\-|–—:(])(?:page|pg\.?)\s*#?\s*\d+(?:\s*(?:of|\/)\s*\d+)?\)?$/i;
+const PAGINATION_CONTAINER_RE = /\b(?:pagination|pager|page-numbers|page-link|page-item|wp-pagenavi|nav-links|paginator|load-more|next-page|prev-page)\b/i;
+const PAGINATION_BLOCK_OPEN_RE = /<(nav|ul|ol|div|section)\b([^>]*\b(?:pagination|pager|page-numbers|wp-pagenavi|nav-links|paginator|load-more|next-page|prev-page)\b[^>]*)>/gi;
+const ARCHIVE_INDEX_ROOT_RE = /^\/(?:categories|category|genres|genre|tags|tag|playlists|playlist|channels|channel|collections|collection|topics|catalog|catalogs|browse|trending|popular|latest|newest|top-rated|most-viewed|most-popular|featured|all-videos|videos|movies|films|shows|series)\/?$/i;
 const TRACKING_PARAMS = new Set([
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
   'fbclid', 'gclid', 'yclid', 'mc_cid', 'mc_eid', 'ref', 'ref_src',
@@ -604,6 +610,110 @@ function isCategoryOrPlaylistUrl(parsed: URL): boolean {
     if (val && val.trim().length >= 2 && !/^\d+$/.test(val.trim())) return true;
   }
   return false;
+}
+
+export type ExtractedLinkRole = 'page-link' | 'category-link' | 'play-link' | 'video-title' | 'other';
+
+function isTrailingNumericPageSegment(parsed: URL, baseUrl?: string): boolean {
+  const m = /^(.*)\/(\d{1,3})\/?$/.exec(parsed.pathname);
+  if (!m) return false;
+  const prefixPath = m[1] || '/';
+  if (baseUrl) {
+    try {
+      const b = new URL(baseUrl);
+      const bPrefix = b.pathname.replace(/\/(?:\d{1,3}\/)?$/, '') || '/';
+      if (prefixPath === bPrefix) return true;
+    } catch {}
+  }
+  return /^\/(?:category|categories|genre|genres|tag|tags|playlist|playlists|videos|movies|latest|popular|trending|page)/i.test(
+    prefixPath
+  );
+}
+
+/**
+ * Clearly separates website links into:
+ * 1) 'play-link' (direct .mp4/.m3u8/.mpd video files or embed players)
+ * 2) 'page-link' (multi-page pagination links: ?page=2, /page/3/, Next, Prev, Page 2, .pagination)
+ * 3) 'category-link' (category/genre/playlist/archive links)
+ * 4) 'video-title' (individual video/watch/movie detail cards)
+ * 5) 'other' (general navigation/links)
+ */
+export function classifyExtractedLink(
+  rawUrl: string,
+  options: {
+    baseUrl?: string;
+    linkText?: string;
+    relAttr?: string;
+    anchorAttrs?: string;
+    containerAttrs?: string;
+    hasCardMedia?: boolean;
+    rawSnippet?: string;
+  } = {}
+): ExtractedLinkRole {
+  if (!rawUrl || typeof rawUrl !== 'string') return 'other';
+  if (isDirectMediaUrl(rawUrl)) return 'play-link';
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, options.baseUrl || 'https://placeholder.invalid');
+  } catch {
+    return 'other';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'other';
+
+  const pathAndQuery = `${parsed.pathname}${parsed.search}`.toLowerCase();
+  const relLower = (options.relAttr || '').toLowerCase();
+  const textClean = cleanText(options.linkText || '', 120);
+  // Check pagination container/link classes & IDs strictly (never href/alt text of a real video title)
+  const anchorClassAndId = options.anchorAttrs
+    ? `${extractAttr(options.anchorAttrs, 'class') || ''} ${extractAttr(options.anchorAttrs, 'id') || ''}`
+    : '';
+  const attrsAndContainer = `${anchorClassAndId} ${options.containerAttrs || ''}`;
+
+  // 1. Multiple-Page / Pagination Links — NEVER classify as video-title or category
+  if (
+    /\b(?:next|prev|previous)\b/.test(relLower) ||
+    PAGINATION_URL_RE.test(pathAndQuery) ||
+    PAGINATION_CONTAINER_RE.test(attrsAndContainer) ||
+    PAGINATION_TEXT_RE.test(textClean) ||
+    PAGINATION_SUFFIX_TEXT_RE.test(textClean) ||
+    CATEGORY_PAGINATION_RE.test(textClean) ||
+    (isTrailingNumericPageSegment(parsed, options.baseUrl) &&
+      (!textClean || PAGINATION_TEXT_RE.test(textClean) || PAGINATION_SUFFIX_TEXT_RE.test(textClean) || textClean.length <= 24))
+  ) {
+    return 'page-link';
+  }
+
+  // 2. Category / Playlist / Archive Index Links — NEVER classify as video-title
+  if (
+    /\b(?:tag|category)\b/.test(relLower) ||
+    /\b(?:cat-link|category-link|genre-link|tag-link|playlist-link|channel-link)\b/i.test(attrsAndContainer) ||
+    isCategoryOrPlaylistUrl(parsed) ||
+    ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)
+  ) {
+    return 'category-link';
+  }
+
+  // 3. Direct Play / Download Links (when not an article/card preview link unless explicitly a download action)
+  const hasExplicitDownloadSignal = hasDownloadSymbolOrHint(
+    options.rawSnippet || options.anchorAttrs || '',
+    options.hasCardMedia ? '' : textClean,
+    pathAndQuery
+  );
+  if (hasExplicitDownloadSignal) {
+    return 'play-link';
+  }
+
+  // 4. Individual Video Title / Detail Page Card
+  if (
+    !SKIP_PATH_RE.test(pathAndQuery) &&
+    !NON_HTML_EXT_RE.test(parsed.pathname) &&
+    (options.hasCardMedia || MEDIA_PAGE_HINT_RE.test(pathAndQuery))
+  ) {
+    return 'video-title';
+  }
+
+  return 'other';
 }
 
 /**
@@ -1009,13 +1119,44 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
     if (normalizeDomain(parsed.hostname) !== baseDomain) continue;
     if (isDirectMediaUrl(fetchUrl) || NON_HTML_EXT_RE.test(parsed.pathname) || SKIP_PATH_RE.test(parsed.pathname + parsed.search)) continue;
-    if (PAGINATION_URL_RE.test(`${parsed.pathname}${parsed.search}`.toLowerCase())) continue;
 
     const normKey = normalizeCrawlUrl(fetchUrl);
     if (!normKey || normKey === basePathNorm) continue;
 
     const pathLower = `${parsed.pathname}${parsed.search}`.toLowerCase();
-    if (isCategoryOrPlaylistUrl(parsed) && !MEDIA_PAGE_HINT_RE.test(pathLower.replace(CATEGORY_URL_SEGMENT_RE, ''))) {
+    const relAttr = extractAttr(attrs, 'rel') || '';
+    const linkTitleAttrEarly = cleanText(extractAttr(attrs, 'title') || extractAttr(attrs, 'aria-label') || '', 140);
+    const rawInnerTextEarly = cleanText(inner, 140);
+
+    // Check enclosing context before anchor for open pagination containers (e.g. <div class="pagination">...)
+    const windowStart = Math.max(0, match.index - 1200);
+    const beforeSlice = sanitized.slice(windowStart, match.index);
+    let insidePaginationContainer = false;
+    PAGINATION_BLOCK_OPEN_RE.lastIndex = 0;
+    let pBlockMatch: RegExpExecArray | null;
+    let lastOpenTag = '';
+    let lastOpenEnd = -1;
+    while ((pBlockMatch = PAGINATION_BLOCK_OPEN_RE.exec(beforeSlice)) !== null) {
+      lastOpenTag = pBlockMatch[1].toLowerCase();
+      lastOpenEnd = pBlockMatch.index + pBlockMatch[0].length;
+    }
+    if (lastOpenTag && lastOpenEnd >= 0) {
+      const afterOpen = beforeSlice.slice(lastOpenEnd);
+      const closeRe = new RegExp(`<\\/${lastOpenTag}\\b`, 'i');
+      if (!closeRe.test(afterOpen)) {
+        insidePaginationContainer = true;
+      }
+    }
+
+    // Strictly reject pagination / multiple-page links and category/archive index links BEFORE extracting card media
+    const earlyRole = classifyExtractedLink(fetchUrl, {
+      baseUrl,
+      linkText: rawInnerTextEarly || linkTitleAttrEarly,
+      relAttr,
+      anchorAttrs: attrs,
+      containerAttrs: insidePaginationContainer ? 'pagination' : '',
+    });
+    if (earlyRole === 'page-link' || earlyRole === 'category-link') {
       continue;
     }
 
@@ -1025,6 +1166,12 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     if (hasLogoInside) continue;
 
     const cardCtx = extractNearestCardContext(sanitized, match.index, match[0].length);
+    if (
+      PAGINATION_CONTAINER_RE.test(cardCtx.containerAttrs) ||
+      PAGINATION_URL_RE.test(pathLower)
+    ) {
+      continue;
+    }
     if (!imgInfo.safeThumb && cardCtx.snippet) {
       imgInfo = extractBestImageFromSnippet(cardCtx.snippet, effectiveBase);
     }
@@ -1038,8 +1185,8 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     const imgAlt = cleanText(extractAttr(imgInfo.imgAttrs, 'alt') || extractAttr(imgInfo.imgAttrs, 'title') || '', 140);
     const headingMatch = /<h[1-5]\b[^>]*>([\s\S]*?)<\/h[1-5]>/i.exec(inner);
     const headingText = headingMatch ? cleanText(headingMatch[1], 140) : '';
-    const linkTitleAttr = cleanText(extractAttr(attrs, 'title') || extractAttr(attrs, 'aria-label') || '', 140);
-    const rawInnerText = cleanText(inner, 140);
+    const linkTitleAttr = linkTitleAttrEarly;
+    const rawInnerText = rawInnerTextEarly;
 
     const durationSourceText = cardCtx.snippet ? cleanText(cardCtx.snippet, 220) : rawInnerText;
     const clockMatch = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(rawInnerText) || /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(durationSourceText);
@@ -1064,7 +1211,10 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     }
 
     if (SKIP_CATALOG_TEXT_RE.test(title)) continue;
-    if (PAGINATION_TEXT_RE.test(title)) continue;
+    if (PAGINATION_TEXT_RE.test(title) || CATEGORY_PAGINATION_RE.test(title)) continue;
+
+    // Also skip titles that explicitly indicate paginated index links (e.g. "Action Videos - Page 2")
+    if (/\bpage\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(title)) continue;
 
     const orphan = orphanMediaByNormUrl.get(normKey);
     const finalThumb = imgInfo.safeThumb || orphan?.thumbnail || '';
@@ -1085,9 +1235,20 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
     if (results.length >= maxItems) continue;
 
-    // Require either a preview thumbnail, a preview video clip, or a heading/media-hinted path so nav links don't pollute the catalog
+    // Require either a preview thumbnail, a preview video clip, or a heading/media-hinted path so nav/page links don't pollute the catalog
     const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
     if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage) continue;
+
+    const finalRole = classifyExtractedLink(fetchUrl, {
+      baseUrl,
+      linkText: title,
+      relAttr,
+      anchorAttrs: attrs,
+      containerAttrs: cardCtx.containerAttrs,
+      hasCardMedia: Boolean(finalThumb || finalPreview || headingMatch),
+      rawSnippet: `<a ${attrs}>${inner}</a>`,
+    });
+    if (finalRole === 'page-link' || finalRole === 'category-link') continue;
 
     const titleKey = title.toLowerCase();
     if (seenTitles.has(titleKey)) continue;
@@ -1304,9 +1465,12 @@ function extractStructuredJsonMedia(node: unknown, out: ExtractedMediaRaw[], dep
   let foundStream = '';
   for (const k of streamKeys) {
     const val = obj[k];
-    if (typeof val === 'string' && /^https?:\/\//i.test(val.trim()) && isDirectMediaUrl(val.trim())) {
-      foundStream = val.trim();
-      break;
+    if (typeof val === 'string') {
+      const candidate = decodeHtmlEntities(val).trim();
+      if (/^(?:https?:\/\/|\/\/|\/)/i.test(candidate) && isDirectMediaUrl(candidate)) {
+        foundStream = candidate;
+        break;
+      }
     }
   }
 
@@ -1337,9 +1501,12 @@ function extractStructuredJsonMedia(node: unknown, out: ExtractedMediaRaw[], dep
     let previewVideoUrl: string | undefined;
     for (const pk of PREVIEW_VIDEO_JSON_KEYS) {
       const pVal = obj[pk];
-      if (typeof pVal === 'string' && isDirectPreviewVideoUrl(pVal)) {
-        previewVideoUrl = pVal.trim();
-        if (/\.mp4(?:[?#]|$)/i.test(previewVideoUrl)) break;
+      if (typeof pVal === 'string') {
+        const cleanPrev = decodeHtmlEntities(pVal).trim();
+        if (PREVIEW_VIDEO_EXT_RE.test(cleanPrev.split('#')[0]) && /^(?:https?:\/\/|\/\/|\/)/i.test(cleanPrev)) {
+          previewVideoUrl = cleanPrev;
+          if (/\.mp4(?:[?#]|$)/i.test(previewVideoUrl)) break;
+        }
       }
     }
 
@@ -1383,8 +1550,8 @@ function extractEmbeddedScriptMedia(rawHtml: string): ExtractedMediaRaw[] {
   let sMatch: RegExpExecArray | null;
   let scriptsChecked = 0;
 
-  // Matches https://... ending in a media extension, optionally with query params
-  const urlRe = /https?:\/\/[^\s"'<>\\`]+?\.(?:mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|avi|flv|mp3|m4a|wav|aac|flac|opus)(?:\?[^\s"'<>\\`]*)?/gi;
+  // Matches https://..., //cdn..., or quoted /path/to/file ending in a media extension, optionally with query params
+  const urlRe = /(?:https?:)?\/\/[^\s"'<>\\`]+?\.(?:mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|avi|flv|mp3|m4a|wav|aac|flac|opus)(?:\?[^\s"'<>\\`]*)?|["'](\/[^"'\s<>\\`]+?\.(?:mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|avi|flv|mp3|m4a|wav|aac|flac|opus)(?:\?[^"'\s<>\\`]*)?)["']/gi;
 
   while ((sMatch = scriptRe.exec(rawHtml)) !== null && scriptsChecked < 35 && results.length < 120) {
     scriptsChecked++;
@@ -1404,21 +1571,24 @@ function extractEmbeddedScriptMedia(rawHtml: string): ExtractedMediaRaw[] {
       }
     }
 
-    // Unescape common JSON/JS URL escapes without eval
+    // Unescape common JSON/JS URL escapes and HTML entities without eval
     const unescaped = rawBody
       .replace(/\\\//g, '/')
+      .replace(/\\u002f/gi, '/')
       .replace(/\\u0026/gi, '&')
       .replace(/\\u003d/gi, '=')
       .replace(/\\u003f/gi, '?')
       .replace(/\\x26/gi, '&')
       .replace(/\\x3d/gi, '=')
-      .replace(/\\x2f/gi, '/');
+      .replace(/\\x2f/gi, '/')
+      .replace(/&amp;/gi, '&');
 
     let uMatch: RegExpExecArray | null;
     urlRe.lastIndex = 0;
     while ((uMatch = urlRe.exec(unescaped)) !== null && results.length < 120) {
-      const candidate = uMatch[0].replace(/[),;.\]]+$/, '');
-      if (candidate.length > 1500) continue;
+      const rawCandidate = uMatch[1] ?? uMatch[0];
+      const candidate = rawCandidate.replace(/[),;.\]"']+$/, '');
+      if (!candidate || candidate.length > 1500) continue;
       // Ignore obvious template strings with ${...} or {{...}}
       if (candidate.includes('${') || candidate.includes('{{')) continue;
 
@@ -1437,12 +1607,14 @@ function extractEmbeddedScriptMedia(rawHtml: string): ExtractedMediaRaw[] {
       const ctxDur = extractContextNumber(ctxWindow, ['duration', 'durationSeconds', 'length']);
       const ctxViews = extractContextNumber(ctxWindow, ['views', 'viewCount', 'views_count']);
 
-      const cleanThumb = ctxThumb && /^https?:\/\//i.test(ctxThumb) && !/\.(?:mp4|m3u8|mpd|webm|mov)(?:[?#]|$)/i.test(ctxThumb)
+      const cleanThumb = ctxThumb && /^(?:https?:\/\/|\/\/|\/)/i.test(ctxThumb) && !/\.(?:mp4|m3u8|mpd|webm|mov)(?:[?#]|$)/i.test(ctxThumb)
         ? ctxThumb
         : undefined;
 
       const ctxPreview = extractContextString(ctxWindow, PREVIEW_VIDEO_JSON_KEYS);
-      const cleanPreview = ctxPreview && isDirectPreviewVideoUrl(ctxPreview) ? ctxPreview : undefined;
+      const cleanPreview = ctxPreview && /^(?:https?:\/\/|\/\/|\/)/i.test(ctxPreview) && PREVIEW_VIDEO_EXT_RE.test(ctxPreview.split('#')[0])
+        ? ctxPreview
+        : undefined;
 
       results.push({
         streamUrl: candidate,
@@ -1823,6 +1995,7 @@ export function extractMediaFromHtml(
 
   const sanitized = sanitizeHtml(html);
   const effectiveBaseUrl = resolveDocumentBaseUrl(sanitized, baseUrl);
+  const pageDrmHints = extractDrmHintsFromText(html, effectiveBaseUrl);
   const microdataItems = extractMicrodataMedia(sanitized);
   const catalogItems = includeCatalog ? extractCatalogContentItems(html, baseUrl, 60) : [];
   const items: MediaItem[] = [];
@@ -1921,6 +2094,7 @@ export function extractMediaFromHtml(
 
     const safePreviewVideo = raw.previewVideoUrl ? resolveSafeHttpUrl(raw.previewVideoUrl, effectiveBaseUrl) : '';
     const validPreviewVideo = safePreviewVideo && isDirectPreviewVideoUrl(safePreviewVideo) ? safePreviewVideo : undefined;
+    const itemDrm = isCatalogCard ? undefined : sanitizeDrmConfig(raw.drm || (isEmbedPlayer ? undefined : pageDrmHints));
 
     items.push({
       id: 'media-' + Math.random().toString(36).substring(2, 9),
@@ -1956,6 +2130,7 @@ export function extractMediaFromHtml(
       views: raw.views,
       qualityLabel: raw.qualityLabel || resolution,
       keywords,
+      ...(itemDrm ? { drm: itemDrm } : {}),
       securityChecks: {
         ssrfClean: true,
         noXss: true,
@@ -1984,9 +2159,12 @@ export function extractMediaFromHtml(
       extractAttr(attrs, 'data-src') ||
       extractAttr(attrs, 'data-video-src') ||
       extractAttr(attrs, 'data-hls') ||
+      extractAttr(attrs, 'data-m3u8') ||
       extractAttr(attrs, 'data-manifest') ||
       extractAttr(attrs, 'data-stream') ||
-      extractAttr(attrs, 'data-mp4');
+      extractAttr(attrs, 'data-mp4') ||
+      extractAttr(attrs, 'data-webm') ||
+      extractAttr(attrs, 'data-url');
     const poster =
       extractAttr(attrs, 'poster') ||
       extractAttr(attrs, 'data-poster') ||
@@ -2001,13 +2179,44 @@ export function extractMediaFromHtml(
       addCandidate({
         streamUrl: src,
         mediaType: 'video',
-        format: /data-hls|data-manifest/i.test(attrs) && !/\.(?:mp4|webm|mov)/i.test(src) ? 'hls' : detectFormat(src),
+        format: /data-hls|data-m3u8|data-manifest/i.test(attrs) && !/\.(?:mp4|webm|mov)/i.test(src) ? 'hls' : detectFormat(src),
         thumbnail: poster,
         title: tagTitle,
         description: tagDesc,
         duration: tagDur,
         resolution: tagRes || detectResolution(`${src} ${tagTitle || ''}`),
       });
+    }
+
+    // Parse Video.js / Plyr JSON configuration attributes (e.g. data-setup='{"sources":[{"src":"...","type":"video/mp4"}]}')
+    const dataSetupRaw = extractAttr(attrs, 'data-setup') || extractAttr(attrs, 'data-config') || extractAttr(attrs, 'data-options');
+    if (dataSetupRaw && dataSetupRaw.trim().startsWith('{')) {
+      try {
+        const decodedSetup = decodeHtmlEntities(dataSetupRaw);
+        const setupDrm = extractDrmHintsFromText(decodedSetup, effectiveBaseUrl);
+        const setupObj = JSON.parse(decodedSetup) as {
+          sources?: Array<{ src?: string; file?: string; type?: string; label?: string; res?: string }>;
+          poster?: string;
+        };
+        if (Array.isArray(setupObj?.sources)) {
+          for (const sEntry of setupObj.sources.slice(0, 10)) {
+            const sUrl = sEntry?.src || sEntry?.file;
+            if (!sUrl) continue;
+            addCandidate({
+              streamUrl: sUrl,
+              mediaType: detectMediaType(sUrl, tagTitle || '', sEntry?.type || ''),
+              format: detectFormat(sUrl, sEntry?.type || ''),
+              thumbnail: setupObj.poster || poster,
+              title: tagTitle,
+              resolution: detectResolution(`${sEntry?.label || ''} ${sEntry?.res || ''} ${sUrl} ${tagTitle || ''}`),
+              qualityLabel: sEntry?.label ? cleanText(sEntry.label, 24) : undefined,
+              ...(setupDrm ? { drm: setupDrm } : {}),
+            });
+          }
+        }
+      } catch {
+        // Ignore malformed data-setup JSON safely
+      }
     }
 
     const sourceRegex = /<source\b([^>]*)\/?>/gi;
@@ -2026,6 +2235,7 @@ export function extractMediaFromHtml(
           thumbnail: poster,
           title: tagTitle,
           resolution: detectResolution(`${sLabel} ${sSrc} ${tagTitle || ''}`),
+          qualityLabel: sLabel ? cleanText(sLabel, 24) : undefined,
         });
       }
     }
@@ -2289,7 +2499,14 @@ export function discoverCrawlLinks(
     if (norm) seen.add(norm);
   }
 
-  const tryClassify = (rawHref: string, relAttr: string, text: string, forcePagination = false, rawHtmlSnippet = '') => {
+  const tryClassify = (
+    rawHref: string,
+    relAttr: string,
+    text: string,
+    forcePagination = false,
+    rawHtmlSnippet = '',
+    anchorAttrs = ''
+  ) => {
     const trimmedHref = rawHref.trim();
     if (!trimmedHref || trimmedHref.startsWith('#') || TEMPLATE_OR_INVALID_LINK_RE.test(trimmedHref)) return;
 
@@ -2320,13 +2537,16 @@ export function discoverCrawlLinks(
     const relLower = relAttr.toLowerCase();
     const textClean = cleanText(text, 80);
     const pathAndQuery = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    const role = classifyExtractedLink(fetchUrl, {
+      baseUrl,
+      linkText: textClean,
+      relAttr: relLower,
+      anchorAttrs,
+      hasCardMedia: /<(?:img|picture|video)\b/i.test(rawHtmlSnippet),
+      rawSnippet: rawHtmlSnippet,
+    });
 
-    if (
-      forcePagination ||
-      relLower.includes('next') ||
-      PAGINATION_URL_RE.test(pathAndQuery) ||
-      PAGINATION_TEXT_RE.test(textClean)
-    ) {
+    if (forcePagination || role === 'page-link') {
       if (paginationLinks.length < maxPerBucket) {
         seen.add(dedupeKey);
         paginationLinks.push(fetchUrl);
@@ -2334,15 +2554,7 @@ export function discoverCrawlLinks(
       return;
     }
 
-    if (hasDownloadSymbolOrHint(rawHtmlSnippet, textClean, pathAndQuery)) {
-      if (downloadLinks.length < maxPerBucket) {
-        seen.add(dedupeKey);
-        downloadLinks.push(fetchUrl);
-      }
-      return;
-    }
-
-    if (isCategoryOrPlaylistUrl(parsed)) {
+    if (role === 'category-link') {
       if (categoryLinks.length < maxPerBucket) {
         seen.add(dedupeKey);
         categoryLinks.push(fetchUrl);
@@ -2350,7 +2562,15 @@ export function discoverCrawlLinks(
       return;
     }
 
-    if (MEDIA_PAGE_HINT_RE.test(pathAndQuery) || MEDIA_PAGE_HINT_RE.test(textClean)) {
+    if (role === 'play-link' || hasDownloadSymbolOrHint(rawHtmlSnippet, textClean, pathAndQuery)) {
+      if (downloadLinks.length < maxPerBucket) {
+        seen.add(dedupeKey);
+        downloadLinks.push(fetchUrl);
+      }
+      return;
+    }
+
+    if (role === 'video-title' || MEDIA_PAGE_HINT_RE.test(pathAndQuery) || MEDIA_PAGE_HINT_RE.test(textClean)) {
       if (detailLinks.length < maxPerBucket) {
         seen.add(dedupeKey);
         detailLinks.push(fetchUrl);
@@ -2372,7 +2592,7 @@ export function discoverCrawlLinks(
     const rel = extractAttr(attrs, 'rel') || '';
     const href = extractAttr(attrs, 'href');
     if (href && rel.toLowerCase().includes('next')) {
-      tryClassify(href, rel, 'next', true, lMatch[0]);
+      tryClassify(href, rel, 'next', true, lMatch[0], attrs);
     }
   }
 
@@ -2387,7 +2607,7 @@ export function discoverCrawlLinks(
     const rel = extractAttr(attrs, 'rel') || '';
     const ariaLabel = extractAttr(attrs, 'aria-label') || '';
     const titleAttr = extractAttr(attrs, 'title') || '';
-    tryClassify(href, rel, `${inner} ${ariaLabel} ${titleAttr}`.trim(), false, aMatch[0]);
+    tryClassify(href, rel, `${inner} ${ariaLabel} ${titleAttr}`.trim(), false, aMatch[0], attrs);
   }
 
   return { paginationLinks, categoryLinks, downloadLinks, detailLinks, otherLinks };

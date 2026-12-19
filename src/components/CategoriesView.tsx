@@ -112,10 +112,16 @@ const GridVideoCard: React.FC<{
   const hasPreviewVideo = Boolean(getSafePreviewVideoUrl(item));
   const isExternal = item.playMode === 'external' || item.sourceKind === 'online-player';
   const isCatalog = item.sourceKind === 'catalog';
-  const typeLabel = isExternal ? 'Stream' : isCatalog ? (item.previewVideoUrl ? 'Clip' : 'Preview') : item.format.toUpperCase();
+  const linkAttached = !isCatalog || Boolean(item.playLinkAttached);
+  const typeLabel = isExternal
+    ? 'Stream Link'
+    : isCatalog
+    ? (hasPreviewVideo ? 'Preview Title' : 'Video Title')
+    : item.format.toUpperCase();
   const metaParts = [
     typeLabel,
     item.resolution && item.resolution !== 'HD' ? item.resolution : '',
+    !isExternal ? (linkAttached ? (hasPreviewVideo ? 'Play & Preview' : 'Play Link Ready') : 'Find Play Link') : '',
     item.sourceName || '',
   ].filter(Boolean);
 

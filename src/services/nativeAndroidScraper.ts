@@ -21,6 +21,7 @@ export interface NativeScrapeParams {
   deepCrawl?: boolean;
   mp4Only?: boolean;
   includeCatalog?: boolean;
+  categoryPagesOnly?: boolean;
   maxPagesInBatch?: number;
   userAgent?: string;
   dohProvider?: DohProvider;
@@ -34,6 +35,8 @@ export interface NativeScrapeResponse {
   statusCode: number;
   items: MediaItem[];
   visitedUrls: string[];
+  pagesCrawled?: unknown[];
+  pagesCrawledCount?: number;
   siteCategories: SiteCategory[];
   error?: string;
 }
@@ -497,6 +500,7 @@ export async function nativeScrapeWebsite(
   const deepCrawl = params.deepCrawl !== false;
   const mp4Only = params.mp4Only !== false;
   const includeCatalog = params.includeCatalog !== false;
+  const categoryPagesOnly = params.categoryPagesOnly === true;
   const maxPages = deepCrawl
     ? Math.max(1, Math.min(params.maxPagesInBatch ?? 6, MAX_DEVICE_PAGES_PER_BATCH))
     : 1;
@@ -603,7 +607,7 @@ export async function nativeScrapeWebsite(
       return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
     }
 
-    const pageCategories = extractSiteCategories(pageRes.body, pageRes.finalUrl, 40);
+    const pageCategories = extractSiteCategories(pageRes.body, pageRes.finalUrl, 60);
     for (const cat of pageCategories) {
       registerSiteCategory(cat);
     }
@@ -648,11 +652,15 @@ export async function nativeScrapeWebsite(
     const normSeed = normalizeCrawlUrl(seed);
     if (normSeed) visited.add(normSeed);
     const links = await processPage(seed, true);
-    for (const u of links.downloadLinks) enqueue(u);
-    for (const u of links.categoryLinks) enqueue(u);
-    for (const u of links.paginationLinks) enqueue(u);
-    for (const u of links.detailLinks) enqueue(u);
-    for (const u of links.otherLinks) enqueue(u);
+    if (categoryPagesOnly) {
+      for (const u of links.paginationLinks) enqueue(u, true);
+    } else {
+      for (const u of links.categoryLinks) enqueue(u);
+      for (const u of links.downloadLinks) enqueue(u);
+      for (const u of links.paginationLinks) enqueue(u);
+      for (const u of links.detailLinks) enqueue(u);
+      for (const u of links.otherLinks) enqueue(u);
+    }
   }
 
   while (pagesProcessed < maxPages && queue.length > 0) {
@@ -664,11 +672,15 @@ export async function nativeScrapeWebsite(
 
     try {
       const links = await processPage(next, false);
-      for (const u of links.downloadLinks) enqueue(u, true);
-      for (const u of links.categoryLinks) enqueue(u, true);
-      for (const u of links.paginationLinks) enqueue(u, true);
-      for (const u of links.detailLinks) enqueue(u);
-      for (const u of links.otherLinks) enqueue(u);
+      if (categoryPagesOnly) {
+        for (const u of links.paginationLinks) enqueue(u, true);
+      } else {
+        for (const u of links.categoryLinks) enqueue(u, true);
+        for (const u of links.downloadLinks) enqueue(u, true);
+        for (const u of links.paginationLinks) enqueue(u, true);
+        for (const u of links.detailLinks) enqueue(u);
+        for (const u of links.otherLinks) enqueue(u);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       // Continue crawling remaining pages if a secondary page fails
@@ -700,6 +712,7 @@ export async function nativeScrapeWebsite(
     statusCode: firstStatusCode,
     items: allItems,
     visitedUrls: Array.from(visited),
+    pagesCrawledCount: pagesProcessed,
     siteCategories,
   };
 }
@@ -748,6 +761,64 @@ export async function nativeResolveMediaItem(
       includeCatalog: false,
     });
 
+    if (!items.some((i) => i.playMode !== 'external') && mp4Only) {
+      const fallbackItems = extractMediaFromHtml(pageRes.body, pageRes.finalUrl, {
+        mp4Only: false,
+        includeCatalog: false,
+      }).filter(
+        (i) =>
+          i.mediaType === 'video' &&
+          ['mp4', 'hls', 'dash', 'webm', 'm4v', 'mov', 'ogv', 'mkv'].includes(i.format.toLowerCase())
+      );
+      if (fallbackItems.length > 0) {
+        items = fallbackItems;
+      }
+    }
+
+    if (items.length === 0) {
+      const discovered = discoverCrawlLinks(pageRes.body, pageRes.finalUrl, new Set([pageRes.finalUrl]), 8);
+      const hopCandidates = [
+        ...discovered.downloadLinks,
+        ...discovered.detailLinks.filter((u) => /\/(?:player|embed|play|watch|download|dl|stream|mirror|file)\b/i.test(u)),
+      ].slice(0, 2);
+
+      if (hopCandidates.length > 0) {
+        const hopHeaders = { ...headers };
+        try {
+          hopHeaders.Referer = `${new URL(pageRes.finalUrl).origin}/`;
+        } catch {}
+
+        for (const hopUrl of hopCandidates) {
+          try {
+            const hopRes = await nativeFetchPage(hopUrl, hopHeaders, httpClient, signal);
+            if (hopRes.isBinaryMedia) {
+              const hopDirect = buildDirectMediaItem(
+                hopRes.finalUrl,
+                hopRes.contentType,
+                hopRes.detectedFilename,
+                hopRes.fileSizeBytes
+              );
+              if (hopDirect && hopDirect.mediaType === 'video') {
+                items.push(hopDirect);
+                break;
+              }
+            } else if (hopRes.statusCode < 400) {
+              const hopExtracted = extractMediaFromHtml(hopRes.body, hopRes.finalUrl, {
+                mp4Only: false,
+                includeCatalog: false,
+              }).filter((i) => i.mediaType === 'video');
+              if (hopExtracted.length > 0) {
+                items.push(...hopExtracted);
+                break;
+              }
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          }
+        }
+      }
+    }
+
     const toProbe = items
       .filter(
         (i) =>
@@ -763,12 +834,7 @@ export async function nativeResolveMediaItem(
       );
       probes.forEach((probe, idx) => {
         const item = toProbe[idx];
-        const isMp4Probe = isMp4VideoUrlOrFile(
-          probe.finalUrl,
-          probe.contentType,
-          probe.detectedFilename
-        );
-        const accepted = probe.isDownloadableFile && (!mp4Only || isMp4Probe);
+        const accepted = probe.isDownloadableFile;
         item.downloadAvailable = accepted;
         item.verificationStatus = probe.blocked
           ? 'blocked'
@@ -790,14 +856,22 @@ export async function nativeResolveMediaItem(
   }
 
   const rankItem = (i: MediaItem): number => {
-    if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 5;
-    if (i.playMode !== 'external' && i.format === 'mp4') return 4;
-    if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 3;
+    if (i.verificationStatus === 'html-page' || i.verificationStatus === 'blocked') return -1;
+    if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 6;
+    if (i.playMode !== 'external' && i.format === 'mp4') return 5;
+    if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 4;
+    if (i.playMode !== 'external' && ['webm', 'm4v', 'mov', 'ogv'].includes(i.format)) return 3;
     if (i.playMode !== 'external') return 2;
     if (i.sourceKind === 'online-player') return 1;
     return 0;
   };
   const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
+  if (bestItem) {
+    const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail;
+    const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
+    if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
+    if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
+  }
 
   return {
     success: true,

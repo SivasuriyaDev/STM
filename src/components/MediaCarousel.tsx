@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Plus, Check } from 'lucide-react';
 import { MediaItem } from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from '../utils/safeUrl.ts';
+import { getDrmBadgeLabel } from '../utils/drmSupport.ts';
 import { VideoPreviewSurface } from './VideoPreviewSurface.tsx';
 
 interface MediaCarouselProps {
@@ -40,14 +41,23 @@ const VideoPosterCard: React.FC<{
   const isCatalog = item.sourceKind === 'catalog';
   const isExternal = item.playMode === 'external' || item.sourceKind === 'online-player';
 
-  const typeLabel = isExternal ? 'Stream' : isCatalog ? (item.previewVideoUrl ? 'Clip' : 'Preview') : item.format.toUpperCase();
+  const linkAttached = !isCatalog || Boolean(item.playLinkAttached);
+  const typeLabel = isExternal
+    ? 'Stream Link'
+    : isCatalog
+    ? (hasPreviewVideo ? 'Preview Title' : 'Video Title')
+    : item.format.toUpperCase();
   const metaParts: string[] = [typeLabel];
+  const drmLabel = getDrmBadgeLabel(item.drm);
+  if (drmLabel) metaParts.push(drmLabel);
   if (item.resolution && item.resolution !== 'HD') metaParts.push(item.resolution);
   if (item.durationFormatted && item.durationFormatted !== 'PREVIEW' && item.durationFormatted !== 'STREAM' && item.durationFormatted !== 'MP4') {
     metaParts.push(item.durationFormatted);
   }
-  if (hasPreviewVideo && !isCatalog) {
-    metaParts.push('Preview');
+  if (!isExternal && linkAttached) {
+    metaParts.push(hasPreviewVideo ? 'Play & Preview' : 'Play Link Ready');
+  } else if (isCatalog) {
+    metaParts.push('Find Play Link');
   } else if (item.sourceName) {
     metaParts.push(item.sourceName);
   }

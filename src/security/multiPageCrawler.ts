@@ -27,6 +27,7 @@ export interface CrawlBatchOptions {
   deepCrawl?: boolean;
   mp4Only?: boolean;
   includeCatalog?: boolean;
+  categoryPagesOnly?: boolean;
   maxPagesInBatch?: number;
   perPageTimeoutMs?: number;
   totalBatchBudgetMs?: number;
@@ -129,6 +130,7 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
   const deepCrawl = options.deepCrawl !== false;
   const mp4Only = options.mp4Only !== false;
   const includeCatalog = options.includeCatalog !== false;
+  const categoryPagesOnly = options.categoryPagesOnly === true;
   const maxPagesInBatch = deepCrawl
     ? Math.max(1, Math.min(options.maxPagesInBatch ?? 6, HARD_MAX_PAGES_PER_BATCH))
     : 1;
@@ -369,7 +371,7 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
       }
 
       // Extract all website-defined categories from navs, taxonomy URLs, and current URL
-      const pageCategories = extractSiteCategories(fetchRes.body, fetchRes.finalUrl, 40);
+      const pageCategories = extractSiteCategories(fetchRes.body, fetchRes.finalUrl, 60);
       for (const cat of pageCategories) {
         registerSiteCategory(cat);
       }
@@ -442,12 +444,17 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
     const links = await processPage(seed, true);
     isFirstFetch = false;
 
-    // Enqueue download-probe links, category pages, and pagination first, media detail pages next, general pages last
-    for (const u of links.downloadLinks) enqueue(u);
-    for (const u of links.categoryLinks) enqueue(u);
-    for (const u of links.paginationLinks) enqueue(u);
-    for (const u of links.detailLinks) enqueue(u);
-    for (const u of links.otherLinks) enqueue(u);
+    // In categoryPagesOnly mode (Stage 2), only follow pagination pages within this category
+    if (categoryPagesOnly) {
+      for (const u of links.paginationLinks) enqueue(u, true);
+    } else {
+      // Enqueue category pages, pagination, and download-probe links first, detail pages next, general pages last
+      for (const u of links.categoryLinks) enqueue(u);
+      for (const u of links.downloadLinks) enqueue(u);
+      for (const u of links.paginationLinks) enqueue(u);
+      for (const u of links.detailLinks) enqueue(u);
+      for (const u of links.otherLinks) enqueue(u);
+    }
   }
 
   // Continue crawling up to maxPagesInBatch with bounded concurrency=2
@@ -473,12 +480,15 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
 
     const waveResults = await Promise.all(waveUrls.map((u) => processPage(u, false)));
     for (const links of waveResults) {
-      // Push newly discovered download, category & pagination links ahead of generic links
-      for (const u of links.downloadLinks) enqueue(u, true);
-      for (const u of links.categoryLinks) enqueue(u, true);
-      for (const u of links.paginationLinks) enqueue(u, true);
-      for (const u of links.detailLinks) enqueue(u);
-      for (const u of links.otherLinks) enqueue(u);
+      if (categoryPagesOnly) {
+        for (const u of links.paginationLinks) enqueue(u, true);
+      } else {
+        for (const u of links.categoryLinks) enqueue(u, true);
+        for (const u of links.downloadLinks) enqueue(u, true);
+        for (const u of links.paginationLinks) enqueue(u, true);
+        for (const u of links.detailLinks) enqueue(u);
+        for (const u of links.otherLinks) enqueue(u);
+      }
     }
   }
 

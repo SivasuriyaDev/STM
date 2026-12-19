@@ -21,6 +21,7 @@ import {
   normalizeCategoryName,
   inferCategoryFromUrl,
   extractSiteCategories,
+  classifyExtractedLink,
 } from '../security/htmlSanitizer.ts';
 import { categorizeMedia } from '../services/mediaCategorizer.ts';
 import {
@@ -1131,4 +1132,94 @@ test('extractSiteCategories discovers query-param playlists, select dropdowns, h
   assert.ok(names.includes('Weekend Mix'));
   assert.ok(names.includes('Retro Classics'));
   assert.ok(names.includes('Tamil HD'));
+});
+
+// -------------------------------------------------------------
+// Test Suite 14: Strict Separation of Page Links, Category Links, Video Titles & Play Links
+// -------------------------------------------------------------
+test('classifyExtractedLink clearly separates page-link, category-link, video-title, and play-link', () => {
+  assert.equal(classifyExtractedLink('https://ott.example.org/videos?page=2', { baseUrl: 'https://ott.example.org/videos/' }), 'page-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/videos/page/3/', { baseUrl: 'https://ott.example.org/videos/' }), 'page-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/videos/2/', { baseUrl: 'https://ott.example.org/videos/', linkText: '2' }), 'page-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/next-videos', { baseUrl: 'https://ott.example.org/', linkText: 'Next »', relAttr: 'next' }), 'page-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/tamil', { baseUrl: 'https://ott.example.org/', linkText: 'Tamil Movies - Page 2' }), 'page-link');
+
+  assert.equal(classifyExtractedLink('https://ott.example.org/videos/category/action/', { baseUrl: 'https://ott.example.org/' }), 'category-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/movies/genre/comedy/', { baseUrl: 'https://ott.example.org/' }), 'category-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/all-videos/', { baseUrl: 'https://ott.example.org/' }), 'category-link');
+
+  assert.equal(classifyExtractedLink('https://cdn.example.org/movie_1080p.mp4', { baseUrl: 'https://ott.example.org/' }), 'play-link');
+  assert.equal(classifyExtractedLink('https://ott.example.org/dl/55', { baseUrl: 'https://ott.example.org/', linkText: '⬇ Download MP4' }), 'play-link');
+
+  assert.equal(classifyExtractedLink('https://ott.example.org/watch/98765', { baseUrl: 'https://ott.example.org/videos/', linkText: 'Ocean Odyssey Full Movie', hasCardMedia: true }), 'video-title');
+  assert.equal(classifyExtractedLink('https://ott.example.org/movies/alpine-peak', { baseUrl: 'https://ott.example.org/', linkText: 'Alpine Peak 4K', hasCardMedia: true }), 'video-title');
+});
+
+test('extractCatalogContentItems and discoverCrawlLinks never convert pagination or category links into video titles', () => {
+  const html = `
+    <html>
+      <body>
+        <section>
+          <h2>Action Movies</h2>
+          <div class="video-grid">
+            <article class="video-card" data-preview="https://cdn.ott.example.org/previews/skyline.mp4">
+              <a href="/watch/skyline-2026">
+                <img src="https://cdn.ott.example.org/posters/skyline.jpg" alt="Skyline Runner" />
+                <h3>Skyline Runner</h3>
+              </a>
+            </article>
+            <article class="video-card">
+              <a href="/watch/98765">
+                <img src="https://cdn.ott.example.org/posters/ocean.jpg" alt="Deep Ocean Documentary" />
+                <h3>Deep Ocean Documentary</h3>
+              </a>
+            </article>
+            <article class="video-card">
+              <a href="/videos/category/tamil-action/">
+                <img src="https://cdn.ott.example.org/posters/cat.jpg" alt="Tamil Action" />
+                <h3>Tamil Action Movies</h3>
+              </a>
+            </article>
+            <article class="video-card">
+              <a href="/movies/genre/sci-fi/">
+                <img src="https://cdn.ott.example.org/posters/scifi.jpg" alt="Sci-Fi Genre" />
+                <h3>Sci-Fi Genre</h3>
+              </a>
+            </article>
+          </div>
+          <div class="pagination">
+            <a class="page-link" href="/videos?page=1">1</a>
+            <a class="page-link" href="/videos?page=2"><img src="/img/next.png" alt="Page 2" /><h3>Page 2</h3></a>
+            <a class="page-link" href="/videos/page/3/">Next »</a>
+            <a class="page-link" href="/videos/4/"><img src="/img/p4.jpg" alt="4" /><span>4</span></a>
+            <a class="page-link" href="/videos/load-batch">Load More Videos</a>
+            <a class="page-link" href="/videos/batch-two">Action Movies - Page 2</a>
+          </div>
+          <article class="video-card">
+            <a href="/watch/after-pagination">
+              <img src="https://cdn.ott.example.org/posters/after.jpg" alt="After Pagination" />
+              <h3>After Pagination Film</h3>
+            </a>
+          </article>
+        </section>
+      </body>
+    </html>
+  `;
+
+  const catalog = extractCatalogContentItems(html, 'https://ott.example.org/videos/');
+  const titles = catalog.map((c) => c.title);
+
+  assert.deepEqual(titles, ['Skyline Runner', 'Deep Ocean Documentary', 'After Pagination Film']);
+  assert.equal(catalog.some((c) => /page\s*\d|next|load more|tamil action|sci-fi genre/i.test(c.title || '')), false);
+
+  const visited = new Set<string>();
+  const links = discoverCrawlLinks(html, 'https://ott.example.org/videos/', visited);
+  assert.ok(links.paginationLinks.includes('https://ott.example.org/videos?page=2'));
+  assert.ok(links.paginationLinks.includes('https://ott.example.org/videos/page/3/'));
+  assert.ok(links.paginationLinks.includes('https://ott.example.org/videos/4/'));
+  assert.ok(links.categoryLinks.includes('https://ott.example.org/videos/category/tamil-action/'));
+  assert.ok(links.categoryLinks.includes('https://ott.example.org/movies/genre/sci-fi/'));
+  assert.ok(links.detailLinks.includes('https://ott.example.org/watch/skyline-2026'));
+  assert.ok(links.detailLinks.includes('https://ott.example.org/watch/98765'));
+  assert.ok(links.detailLinks.includes('https://ott.example.org/watch/after-pagination'));
 });

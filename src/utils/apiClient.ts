@@ -76,6 +76,30 @@ export function buildImageProxyUrl(targetUrl: string): string {
   return apiUrl(`/api/image-proxy?url=${encodeURIComponent(targetUrl)}`);
 }
 
+export function canUseMediaProxy(): boolean {
+  return !isNativeAndroidApp() || Boolean(getApiBaseUrl());
+}
+
+export function buildMediaProxyUrl(targetUrl: string, refererUrl?: string): string {
+  const params = new URLSearchParams({ url: targetUrl });
+  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    params.set('ref', refererUrl);
+  }
+  return apiUrl(`/api/media-proxy?${params.toString()}`);
+}
+
+export function canUseDrmLicenseProxy(): boolean {
+  return !isNativeAndroidApp() || Boolean(getApiBaseUrl());
+}
+
+export function buildDrmLicenseProxyUrl(licenseUrl: string, refererUrl?: string): string {
+  const params = new URLSearchParams({ url: licenseUrl });
+  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    params.set('ref', refererUrl);
+  }
+  return apiUrl(`/api/drm-license-proxy?${params.toString()}`);
+}
+
 export function isNativeAndroidApp(): boolean {
   try {
     if (typeof Capacitor?.isNativePlatform === 'function' && Capacitor.isNativePlatform()) {

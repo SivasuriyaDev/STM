@@ -6,6 +6,18 @@ export type MediaCategory =
   | 'Documentaries & Tech'
   | 'Shorts & Clips';
 
+export type DrmSystemType = 'auto' | 'widevine' | 'playready' | 'clearkey' | 'fairplay';
+
+export interface DrmConfig {
+  system?: DrmSystemType;
+  licenseUrl?: string;
+  clearKeys?: Record<string, string>; // keyId (32-char hex) -> key (32-char hex)
+  certificateUrl?: string;
+  headers?: Record<string, string>;
+  useLicenseProxy?: boolean;
+  detectedSystems?: string[];
+}
+
 export interface MediaItem {
   id: string;
   title: string;
@@ -13,7 +25,7 @@ export interface MediaItem {
   sourceUrl: string;
   streamUrl: string;
   mediaType: 'video' | 'audio';
-  format: string; // e.g. 'mp4', 'webm', 'mp3', 'hls'
+  format: string; // e.g. 'mp4', 'webm', 'mp3', 'hls', 'dash'
   resolution?: string; // e.g. '1080p', '4K', '720p'
   duration: number; // in seconds
   durationFormatted: string; // e.g. '10:45'
@@ -43,6 +55,8 @@ export interface MediaItem {
   qualityLabel?: string;
   keywords?: string[];
   qualityVariants?: MediaItem[];
+  playLinkAttached?: boolean;
+  drm?: DrmConfig;
   securityChecks: {
     ssrfClean: boolean;
     noXss: boolean;
@@ -71,8 +85,28 @@ export interface SavedWebsiteSource {
   lastSyncedAt?: string;
   status: 'idle' | 'syncing' | 'ready' | 'error';
   errorMessage?: string;
+  pagesScanned?: number;
   categoryCount: number;
   videoCount: number;
+  thumbnailCount?: number;
+  previewCount?: number;
+  attachedLinkCount?: number;
+}
+
+export interface SyncProgressState {
+  sourceId: string;
+  sourceName: string;
+  step: 1 | 2 | 3;
+  stage: string;
+  pagesCrawled: number;
+  categoriesFound: number;
+  loadedCategories: number;
+  totalCategories: number;
+  videosFound: number;
+  thumbnailsFound: number;
+  previewsFound: number;
+  linksAttached: number;
+  linksTotal: number;
 }
 
 export interface CategoryShelf {

@@ -23,6 +23,9 @@ export interface NativeScrapeParams {
   includeCatalog?: boolean;
   categoryPagesOnly?: boolean;
   maxPagesInBatch?: number;
+  queueUrls?: string[];
+  visitedUrls?: string[];
+  seenStreamUrls?: string[];
   userAgent?: string;
   dohProvider?: DohProvider;
   proxyUrl?: string;
@@ -36,6 +39,9 @@ export interface NativeScrapeResponse {
   statusCode: number;
   items: MediaItem[];
   visitedUrls: string[];
+  remainingQueue?: string[];
+  seenStreamUrls?: string[];
+  hasMore?: boolean;
   pagesCrawled?: unknown[];
   pagesCrawledCount?: number;
   siteCategories: SiteCategory[];
@@ -517,7 +523,14 @@ export async function nativeScrapeWebsite(
   }
 
   const visited = new Set<string>();
-  const seenStreams = new Set<string>();
+  for (const u of params.visitedUrls || []) {
+    if (typeof u !== 'string') continue;
+    const norm = normalizeCrawlUrl(u);
+    if (norm) visited.add(norm);
+  }
+  const seenStreams = new Set<string>(
+    (params.seenStreamUrls || []).slice(0, 2500).filter((u) => typeof u === 'string')
+  );
   const queue: string[] = [];
   const queuedSet = new Set<string>();
   const allItems: MediaItem[] = [];
@@ -538,13 +551,28 @@ export async function nativeScrapeWebsite(
     const cleanUrl = rawUrl.split('#')[0];
     const norm = normalizeCrawlUrl(cleanUrl);
     if (!norm || visited.has(norm) || queuedSet.has(norm)) return;
-    if (queue.length >= 150) return;
+    if (queue.length >= 400) return;
     queuedSet.add(norm);
     if (front) queue.unshift(cleanUrl);
     else queue.push(cleanUrl);
   };
 
-  enqueue(seedCheck.url, true);
+  let isFirstFetch = !(params.visitedUrls && params.visitedUrls.length > 0);
+  if (params.queueUrls && params.queueUrls.length > 0) {
+    let seedDomain = '';
+    try {
+      seedDomain = new URL(seedCheck.url).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {}
+    for (const candidate of params.queueUrls.slice(0, 400)) {
+      if (typeof candidate !== 'string') continue;
+      try {
+        const cDomain = new URL(candidate).hostname.toLowerCase().replace(/^www\./, '');
+        if (cDomain === seedDomain) enqueue(candidate);
+      } catch {}
+    }
+  } else {
+    enqueue(seedCheck.url, true);
+  }
   let finalSeedUrl = seedCheck.url;
   let firstStatusCode = 200;
   let pagesProcessed = 0;
@@ -614,7 +642,7 @@ export async function nativeScrapeWebsite(
       return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
     }
 
-    const pageCategories = extractSiteCategories(pageRes.body, pageRes.finalUrl, 60);
+    const pageCategories = extractSiteCategories(pageRes.body, pageRes.finalUrl, 0);
     for (const cat of pageCategories) {
       registerSiteCategory(cat);
     }
@@ -684,14 +712,15 @@ export async function nativeScrapeWebsite(
     if (!deepCrawl) {
       return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
     }
-    return discoverCrawlLinks(pageRes.body, pageRes.finalUrl, visited, 35);
+    return discoverCrawlLinks(pageRes.body, pageRes.finalUrl, visited, 60);
   };
 
-  if (queue.length > 0) {
+  if (isFirstFetch && queue.length > 0) {
     const seed = queue.shift()!;
     const normSeed = normalizeCrawlUrl(seed);
     if (normSeed) visited.add(normSeed);
     const links = await processPage(seed, true);
+    isFirstFetch = false;
     if (categoryPagesOnly) {
       for (const u of links.paginationLinks) enqueue(u, true);
     } else {
@@ -751,7 +780,10 @@ export async function nativeScrapeWebsite(
     finalUrl: finalSeedUrl,
     statusCode: firstStatusCode,
     items: allItems,
-    visitedUrls: Array.from(visited),
+    visitedUrls: Array.from(visited).slice(-1500),
+    remainingQueue: queue.slice(0, 400),
+    seenStreamUrls: Array.from(seenStreams).slice(-2500),
+    hasMore: queue.length > 0,
     pagesCrawledCount: pagesProcessed,
     siteCategories,
   };

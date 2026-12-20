@@ -101,8 +101,8 @@ export class ScraperRateLimiter {
   }
 }
 
-export const scraperRateLimiter = new ScraperRateLimiter(60, 4);
-export const apiRateLimiter = new ScraperRateLimiter(60, 10);
+export const scraperRateLimiter = new ScraperRateLimiter(180, 6);
+export const apiRateLimiter = new ScraperRateLimiter(240, 12);
 export const mediaProxyRateLimiter = new ScraperRateLimiter(600, 16);
 export const mediaTranscodeRateLimiter = new ScraperRateLimiter(30, 2);
 

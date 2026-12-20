@@ -106,9 +106,9 @@ export function buildDownloadCheckSummary(items: MediaItem[], mp4Only = false): 
 }
 
 const HARD_MAX_PAGES_PER_BATCH = 8;
-const MAX_QUEUE_SIZE = 200;
-const MAX_VISITED_SIZE = 500;
-const MAX_SEEN_STREAMS = 1000;
+const MAX_QUEUE_SIZE = 400;
+const MAX_VISITED_SIZE = 1500;
+const MAX_SEEN_STREAMS = 2500;
 const CONCURRENCY = 2;
 
 function isMediaContentType(contentType: string): boolean {
@@ -373,8 +373,8 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
         return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
       }
 
-      // Extract all website-defined categories from navs, taxonomy URLs, and current URL
-      const pageCategories = extractSiteCategories(fetchRes.body, fetchRes.finalUrl, 60);
+      // Extract all website-defined categories from navs, taxonomy URLs, and current URL (unlimited)
+      const pageCategories = extractSiteCategories(fetchRes.body, fetchRes.finalUrl, 0);
       for (const cat of pageCategories) {
         registerSiteCategory(cat);
       }
@@ -455,7 +455,7 @@ export async function crawlMediaBatch(options: CrawlBatchOptions): Promise<Crawl
         return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
       }
 
-      return discoverCrawlLinks(fetchRes.body, fetchRes.finalUrl, visited, 35);
+      return discoverCrawlLinks(fetchRes.body, fetchRes.finalUrl, visited, 60);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Fetch error';
       // If the seed URL itself fails security policy, propagate immediately so UI shows the SSRF block banner

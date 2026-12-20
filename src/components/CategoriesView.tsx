@@ -12,7 +12,7 @@ import { buildImageProxyUrl, canUseImageProxy } from '../utils/apiClient.ts';
 import { VideoPreviewSurface } from './VideoPreviewSurface.tsx';
 import { SeriesOrganizerSection } from './SeriesOrganizerSection.tsx';
 import { groupSeriesAndEpisodes } from '../utils/episodeOrganizer.ts';
-import { groupShelvesBySource } from '../utils/sourceManager.ts';
+import { groupShelvesBySource, MAX_SAVED_SOURCES } from '../utils/sourceManager.ts';
 import { extractCategoryFacets, filterCategoryShelves } from '../utils/categoryTaxonomy.ts';
 
 interface CategoriesViewProps {
@@ -302,7 +302,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
           No categories loaded yet
         </h1>
         <p className="text-sm text-slate-400 max-w-md mx-auto">
-          Save up to 3 websites to automatically discover and load every video category and playlist separately.
+          Save up to {MAX_SAVED_SOURCES} websites to automatically discover and load every video category and playlist separately.
         </p>
         <button
           type="button"

@@ -249,13 +249,13 @@ async function startServer() {
       );
 
       const safeQueue = Array.isArray(queueUrls)
-        ? queueUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 200)
+        ? queueUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 400)
         : undefined;
       const safeVisited = Array.isArray(visitedUrls)
-        ? visitedUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 500)
+        ? visitedUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 1500)
         : undefined;
       const safeSeenStreams = Array.isArray(seenStreamUrls)
-        ? seenStreamUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 1000)
+        ? seenStreamUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length <= 2048).slice(0, 2500)
         : undefined;
 
       const resolvedMp4Only = mp4Only !== false;

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Plus,
@@ -17,13 +17,30 @@ import {
   ChevronDown,
   ChevronUp,
   Github,
+  SlidersHorizontal,
+  RotateCcw,
+  Clock,
 } from 'lucide-react';
-import { DrmSystemType, MediaItem, SavedWebsiteSource, ScraperConfig, SyncProgressState } from '../types/index.ts';
+import {
+  CrawlLimitsConfig,
+  DrmSystemType,
+  MediaItem,
+  SavedWebsiteSource,
+  ScraperConfig,
+  SyncProgressState,
+} from '../types/index.ts';
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
 import { isHlsStreamUrl } from '../utils/playbackRecovery.ts';
 import { isDashStreamUrl, parseClearKeyInput, sanitizeDrmConfig } from '../utils/drmSupport.ts';
 import {
   MAX_SAVED_SOURCES,
+  DEFAULT_CRAWL_LIMITS,
+  MAX_CUSTOM_CRAWL_LIMIT,
+  AUTO_UPDATE_INTERVAL_PRESETS,
+  DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES,
+  MIN_AUTO_UPDATE_INTERVAL_MINUTES,
+  MAX_AUTO_UPDATE_INTERVAL_MINUTES,
+  formatAutoUpdateIntervalLabel,
   normalizeSourceUrl,
   canAddSource,
   computeLibraryStats,
@@ -56,9 +73,19 @@ interface SourcesDrawerModalProps {
   onPlayDirectStream?: (item: MediaItem) => void;
   autoUpdateEnabled?: boolean;
   onToggleAutoUpdate?: () => void;
+  autoUpdateIntervalMinutes?: number;
+  onUpdateAutoUpdateInterval?: (minutes: number) => void;
+  crawlLimits?: CrawlLimitsConfig;
+  onUpdateCrawlLimits?: (next: CrawlLimitsConfig) => void;
+  onResetCrawlLimits?: () => void;
   activeScraperConfig?: ScraperConfig | null;
   onOpenGitHubConfig?: () => void;
   onLoadGitHubUrl?: (url: string) => void;
+}
+
+function formatLimitLabel(val: number | null, unitSingular: string, unitPlural: string): string {
+  if (val === null) return `Unlimited ${unitPlural}`;
+  return `${val} ${val === 1 ? unitSingular : unitPlural}`;
 }
 
 function getProgressPercent(progress: SyncProgressState): number {
@@ -93,6 +120,11 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   onPlayDirectStream,
   autoUpdateEnabled = true,
   onToggleAutoUpdate,
+  autoUpdateIntervalMinutes = DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES,
+  onUpdateAutoUpdateInterval,
+  crawlLimits = DEFAULT_CRAWL_LIMITS,
+  onUpdateCrawlLimits,
+  onResetCrawlLimits,
   activeScraperConfig = null,
   onOpenGitHubConfig,
   onLoadGitHubUrl,
@@ -102,6 +134,9 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearedNotice, setClearedNotice] = useState(false);
+  const [showAutoUpdateTime, setShowAutoUpdateTime] = useState(false);
+  const [customIntervalDraft, setCustomIntervalDraft] = useState(String(autoUpdateIntervalMinutes));
+  const [showCrawlLimits, setShowCrawlLimits] = useState(false);
 
   // Direct Stream / DRM quick launcher state
   const [showDirectDrm, setShowDirectDrm] = useState(false);
@@ -113,7 +148,64 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   const [directUseProxy, setDirectUseProxy] = useState(false);
   const [directError, setDirectError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setCustomIntervalDraft(String(autoUpdateIntervalMinutes));
+  }, [autoUpdateIntervalMinutes]);
+
   if (!isOpen) return null;
+
+  const handleCustomIntervalChange = (rawValue: string) => {
+    setCustomIntervalDraft(rawValue);
+    if (!onUpdateAutoUpdateInterval) return;
+    const trimmed = rawValue.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < MIN_AUTO_UPDATE_INTERVAL_MINUTES) return;
+    const clamped = Math.min(Math.floor(parsed), MAX_AUTO_UPDATE_INTERVAL_MINUTES);
+    onUpdateAutoUpdateInterval(clamped);
+  };
+
+  const handleCustomIntervalBlur = () => {
+    if (!onUpdateAutoUpdateInterval) return;
+    const trimmed = customIntervalDraft.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isFinite(parsed) || parsed < MIN_AUTO_UPDATE_INTERVAL_MINUTES) {
+      setCustomIntervalDraft(String(autoUpdateIntervalMinutes));
+      return;
+    }
+    const clamped = Math.max(
+      MIN_AUTO_UPDATE_INTERVAL_MINUTES,
+      Math.min(Math.floor(parsed), MAX_AUTO_UPDATE_INTERVAL_MINUTES)
+    );
+    onUpdateAutoUpdateInterval(clamped);
+    setCustomIntervalDraft(String(clamped));
+  };
+
+  const isDefaultCrawlLimits =
+    crawlLimits.maxPagesPerSync === DEFAULT_CRAWL_LIMITS.maxPagesPerSync &&
+    crawlLimits.maxCategories === DEFAULT_CRAWL_LIMITS.maxCategories &&
+    crawlLimits.maxLinksToResolve === DEFAULT_CRAWL_LIMITS.maxLinksToResolve;
+
+  const updateLimitField = (field: keyof CrawlLimitsConfig, value: number | null) => {
+    if (!onUpdateCrawlLimits) return;
+    onUpdateCrawlLimits({
+      ...crawlLimits,
+      [field]: value,
+    });
+  };
+
+  const handleNumericLimitInput = (field: keyof CrawlLimitsConfig, rawValue: string) => {
+    if (!onUpdateCrawlLimits) return;
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      updateLimitField(field, null);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) return;
+    const clamped = Math.max(1, Math.min(Math.floor(parsed), MAX_CUSTOM_CRAWL_LIMIT));
+    updateLimitField(field, clamped);
+  };
 
   const isBusy = Boolean(syncProgress);
   const canAddMore = sources.length < MAX_SAVED_SOURCES;
@@ -450,29 +542,300 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
 
           {/* Automatic Background Update Control */}
           {onToggleAutoUpdate && (
-            <div className="px-4 py-3 rounded-xl bg-[#111a2b] border border-white/[0.08] flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-xs sm:text-sm font-semibold text-white">
-                  Auto-update linked websites
-                </p>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Automatically checks saved sites on open &amp; every 15 minutes for new videos and episodes
-                </p>
+            <div className="rounded-xl bg-[#111a2b] border border-white/[0.08] overflow-hidden">
+              <div className="px-4 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-semibold text-white">
+                    Auto-update linked websites
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                    {autoUpdateEnabled
+                      ? `Checks saved sites on open & every ${formatAutoUpdateIntervalLabel(autoUpdateIntervalMinutes)} for new videos`
+                      : `Paused · Interval set to every ${formatAutoUpdateIntervalLabel(autoUpdateIntervalMinutes)}`}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onUpdateAutoUpdateInterval && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAutoUpdateTime((prev) => !prev)}
+                      aria-expanded={showAutoUpdateTime}
+                      aria-label="Set auto-update time interval"
+                      className="h-8 px-2.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer tabular-nums"
+                    >
+                      <Clock className="w-3.5 h-3.5 text-[#6db5ff]" />
+                      <span>{formatAutoUpdateIntervalLabel(autoUpdateIntervalMinutes)}</span>
+                      {showAutoUpdateTime ? (
+                        <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoUpdateEnabled}
+                    aria-label="Toggle auto-update for linked websites"
+                    onClick={onToggleAutoUpdate}
+                    className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                      autoUpdateEnabled
+                        ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
+                        : 'bg-white/[0.06] border border-white/10 text-slate-300'
+                    }`}
+                  >
+                    {autoUpdateEnabled ? 'Auto On' : 'Off'}
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autoUpdateEnabled}
-                aria-label="Toggle auto-update for linked websites"
-                onClick={onToggleAutoUpdate}
-                className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
-                  autoUpdateEnabled
-                    ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
-                    : 'bg-white/[0.06] border border-white/10 text-slate-300'
-                }`}
-              >
-                {autoUpdateEnabled ? 'Auto On' : 'Off'}
-              </button>
+
+              {showAutoUpdateTime && onUpdateAutoUpdateInterval && (
+                <div className="px-4 pb-3.5 pt-3 border-t border-white/[0.08] space-y-2.5 bg-[#0d1524]">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="auto-update-interval-input" className="text-xs font-semibold text-slate-200">
+                      Auto-Update Time Interval
+                    </label>
+                    <span className="text-[11px] text-[#6db5ff] font-medium tabular-nums">
+                      Every {formatAutoUpdateIntervalLabel(autoUpdateIntervalMinutes)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {AUTO_UPDATE_INTERVAL_PRESETS.map((mins) => {
+                      const active = autoUpdateIntervalMinutes === mins;
+                      return (
+                        <button
+                          key={`interval-${mins}`}
+                          type="button"
+                          onClick={() => onUpdateAutoUpdateInterval(mins)}
+                          className={`h-7 px-2.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer tabular-nums ${
+                            active
+                              ? 'bg-[#1d7bf5] text-white'
+                              : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-300'
+                          }`}
+                        >
+                          {formatAutoUpdateIntervalLabel(mins)}
+                        </button>
+                      );
+                    })}
+
+                    <div className="inline-flex items-center gap-1.5">
+                      <input
+                        id="auto-update-interval-input"
+                        type="number"
+                        min={MIN_AUTO_UPDATE_INTERVAL_MINUTES}
+                        max={MAX_AUTO_UPDATE_INTERVAL_MINUTES}
+                        value={customIntervalDraft}
+                        onChange={(e) => handleCustomIntervalChange(e.target.value)}
+                        onBlur={handleCustomIntervalBlur}
+                        aria-label="Custom auto-update interval in minutes"
+                        className="w-20 h-7 px-2 rounded-md bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-[11px] text-white placeholder:text-slate-500 focus:outline-none tabular-nums"
+                      />
+                      <span className="text-[11px] text-slate-400">min</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <p className="text-[11px] text-slate-400">
+                      Choose 1–{MAX_AUTO_UPDATE_INTERVAL_MINUTES} minutes (up to 24 hrs). Pauses automatically while watching videos.
+                    </p>
+                    {autoUpdateIntervalMinutes !== DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateAutoUpdateInterval(DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES)}
+                        className="h-7 px-2.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] font-medium text-slate-200 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Reset ({DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES} min)
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Manual Crawl & Category Limits Settings */}
+          {onUpdateCrawlLimits && (
+            <div className="rounded-xl bg-[#111a2b] border border-white/[0.08] overflow-hidden">
+              <div className="px-4 py-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#1d7bf5]/15 text-[#6db5ff] flex items-center justify-center shrink-0">
+                    <SlidersHorizontal className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-white">
+                      Page &amp; Category Sync Limits
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums truncate">
+                      {formatLimitLabel(crawlLimits.maxPagesPerSync, 'page', 'pages')} ·{' '}
+                      {formatLimitLabel(crawlLimits.maxCategories, 'category', 'categories')} ·{' '}
+                      {formatLimitLabel(crawlLimits.maxLinksToResolve, 'play link', 'play links')}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCrawlLimits((prev) => !prev)}
+                  aria-expanded={showCrawlLimits}
+                  aria-label="Customize page and category sync limits"
+                  className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                >
+                  <span>{showCrawlLimits ? 'Hide' : 'Customize'}</span>
+                  {showCrawlLimits ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                </button>
+              </div>
+
+              {showCrawlLimits && (
+                <div className="px-4 pb-4 pt-3 border-t border-white/[0.08] space-y-4 bg-[#0d1524]">
+                  {/* Max Pages per Sync */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="crawl-max-pages-input" className="text-xs font-semibold text-slate-200">
+                        Max Pages per Sync
+                      </label>
+                      <span className="text-[11px] text-[#6db5ff] font-medium tabular-nums">
+                        {crawlLimits.maxPagesPerSync === null ? 'Unlimited' : `${crawlLimits.maxPagesPerSync} pages`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[80, 150, 300, 500, null].map((preset) => {
+                        const active = crawlLimits.maxPagesPerSync === preset;
+                        return (
+                          <button
+                            key={`pages-${preset ?? 'unlimited'}`}
+                            type="button"
+                            onClick={() => updateLimitField('maxPagesPerSync', preset)}
+                            className={`h-7 px-2.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer tabular-nums ${
+                              active
+                                ? 'bg-[#1d7bf5] text-white'
+                                : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-300'
+                            }`}
+                          >
+                            {preset === null ? 'Unlimited' : preset}
+                          </button>
+                        );
+                      })}
+                      <input
+                        id="crawl-max-pages-input"
+                        type="number"
+                        min={1}
+                        max={MAX_CUSTOM_CRAWL_LIMIT}
+                        value={crawlLimits.maxPagesPerSync ?? ''}
+                        onChange={(e) => handleNumericLimitInput('maxPagesPerSync', e.target.value)}
+                        placeholder="Unlimited"
+                        aria-label="Custom max pages per sync"
+                        className="w-24 h-7 px-2.5 rounded-md bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-[11px] text-white placeholder:text-slate-500 focus:outline-none tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Max Categories */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="crawl-max-categories-input" className="text-xs font-semibold text-slate-200">
+                        Max Categories to Load
+                      </label>
+                      <span className="text-[11px] text-[#6db5ff] font-medium tabular-nums">
+                        {crawlLimits.maxCategories === null ? 'Unlimited' : `${crawlLimits.maxCategories} categories`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[null, 24, 50, 100].map((preset) => {
+                        const active = crawlLimits.maxCategories === preset;
+                        return (
+                          <button
+                            key={`cats-${preset ?? 'unlimited'}`}
+                            type="button"
+                            onClick={() => updateLimitField('maxCategories', preset)}
+                            className={`h-7 px-2.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer tabular-nums ${
+                              active
+                                ? 'bg-[#1d7bf5] text-white'
+                                : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-300'
+                            }`}
+                          >
+                            {preset === null ? 'Unlimited' : preset}
+                          </button>
+                        );
+                      })}
+                      <input
+                        id="crawl-max-categories-input"
+                        type="number"
+                        min={1}
+                        max={MAX_CUSTOM_CRAWL_LIMIT}
+                        value={crawlLimits.maxCategories ?? ''}
+                        onChange={(e) => handleNumericLimitInput('maxCategories', e.target.value)}
+                        placeholder="Unlimited"
+                        aria-label="Custom max categories"
+                        className="w-24 h-7 px-2.5 rounded-md bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-[11px] text-white placeholder:text-slate-500 focus:outline-none tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Max Play Links to Resolve (Stage 3) */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="crawl-max-links-input" className="text-xs font-semibold text-slate-200">
+                        Play Links to Resolve (Stage 3)
+                      </label>
+                      <span className="text-[11px] text-[#6db5ff] font-medium tabular-nums">
+                        {crawlLimits.maxLinksToResolve === null ? 'Unlimited' : `${crawlLimits.maxLinksToResolve} links`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[80, 150, 300, null].map((preset) => {
+                        const active = crawlLimits.maxLinksToResolve === preset;
+                        return (
+                          <button
+                            key={`links-${preset ?? 'unlimited'}`}
+                            type="button"
+                            onClick={() => updateLimitField('maxLinksToResolve', preset)}
+                            className={`h-7 px-2.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer tabular-nums ${
+                              active
+                                ? 'bg-[#1d7bf5] text-white'
+                                : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-300'
+                            }`}
+                          >
+                            {preset === null ? 'Unlimited' : preset}
+                          </button>
+                        );
+                      })}
+                      <input
+                        id="crawl-max-links-input"
+                        type="number"
+                        min={1}
+                        max={MAX_CUSTOM_CRAWL_LIMIT}
+                        value={crawlLimits.maxLinksToResolve ?? ''}
+                        onChange={(e) => handleNumericLimitInput('maxLinksToResolve', e.target.value)}
+                        placeholder="Unlimited"
+                        aria-label="Custom max play links to resolve"
+                        className="w-24 h-7 px-2.5 rounded-md bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-[11px] text-white placeholder:text-slate-500 focus:outline-none tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Footer helper + Reset */}
+                  <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-slate-400">
+                      Applies on your next Sync or Refresh All (up to {MAX_CUSTOM_CRAWL_LIMIT} or Unlimited).
+                    </p>
+                    {onResetCrawlLimits && !isDefaultCrawlLimits && (
+                      <button
+                        type="button"
+                        onClick={onResetCrawlLimits}
+                        className="h-7 px-2.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] font-medium text-slate-200 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Reset Defaults
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

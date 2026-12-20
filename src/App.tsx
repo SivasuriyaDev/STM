@@ -53,13 +53,18 @@ import {
   planCategoryUrlsToAutoLoad,
   buildCategoryShelves,
   groupShelvesBySource,
-  DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  DEFAULT_CRAWL_LIMITS,
   findSourcesDueForAutoUpdate,
   loadStoredAutoUpdateEnabled,
+  loadStoredAutoUpdateIntervalMinutes,
+  loadStoredCrawlLimits,
   saveStoredAutoUpdateEnabled,
+  saveStoredAutoUpdateIntervalMinutes,
+  saveStoredCrawlLimits,
   shouldRunBackgroundAutoUpdate,
 } from './utils/sourceManager.ts';
 import {
+  CrawlLimitsConfig,
   DrmConfig,
   GitHubRepoAnalysisResult,
   MediaItem,
@@ -225,6 +230,10 @@ export default function App() {
   const [activeScraperConfig, setActiveScraperConfig] = useState<ScraperConfig | null>(() => loadStoredScraperConfig());
   const [syncProgress, setSyncProgress] = useState<SyncProgressState | null>(null);
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => loadStoredAutoUpdateEnabled());
+  const [autoUpdateIntervalMinutes, setAutoUpdateIntervalMinutes] = useState<number>(() =>
+    loadStoredAutoUpdateIntervalMinutes()
+  );
+  const [crawlLimits, setCrawlLimits] = useState<CrawlLimitsConfig>(() => loadStoredCrawlLimits());
   const [emptyUrlInput, setEmptyUrlInput] = useState<string>('');
   const [emptyFormError, setEmptyFormError] = useState<string | null>(null);
 
@@ -237,6 +246,8 @@ export default function App() {
   const syncProgressRef = useRef<SyncProgressState | null>(syncProgress);
   const activeMediaRef = useRef<MediaItem | null>(activeMediaForPlayer);
   const autoUpdateEnabledRef = useRef<boolean>(autoUpdateEnabled);
+  const autoUpdateIntervalMinutesRef = useRef<number>(autoUpdateIntervalMinutes);
+  const crawlLimitsRef = useRef<CrawlLimitsConfig>(crawlLimits);
   const activeScraperConfigRef = useRef<ScraperConfig | null>(activeScraperConfig);
   const lastAutoCheckMapRef = useRef<Record<string, number>>({});
   const autoSyncRunningRef = useRef<boolean>(false);
@@ -256,6 +267,12 @@ export default function App() {
   useEffect(() => {
     autoUpdateEnabledRef.current = autoUpdateEnabled;
   }, [autoUpdateEnabled]);
+  useEffect(() => {
+    autoUpdateIntervalMinutesRef.current = autoUpdateIntervalMinutes;
+  }, [autoUpdateIntervalMinutes]);
+  useEffect(() => {
+    crawlLimitsRef.current = crawlLimits;
+  }, [crawlLimits]);
   useEffect(() => {
     activeScraperConfigRef.current = activeScraperConfig;
   }, [activeScraperConfig]);
@@ -303,6 +320,24 @@ export default function App() {
       saveStoredAutoUpdateEnabled(next);
       return next;
     });
+  }, []);
+
+  const handleUpdateAutoUpdateInterval = useCallback((minutes: number) => {
+    const clean = saveStoredAutoUpdateIntervalMinutes(minutes);
+    autoUpdateIntervalMinutesRef.current = clean;
+    setAutoUpdateIntervalMinutes(clean);
+  }, []);
+
+  const handleUpdateCrawlLimits = useCallback((next: CrawlLimitsConfig) => {
+    const clean = saveStoredCrawlLimits(next);
+    crawlLimitsRef.current = clean;
+    setCrawlLimits(clean);
+  }, []);
+
+  const handleResetCrawlLimits = useCallback(() => {
+    const clean = saveStoredCrawlLimits({ ...DEFAULT_CRAWL_LIMITS });
+    crawlLimitsRef.current = clean;
+    setCrawlLimits(clean);
   }, []);
 
   const persistAppLockConfig = useCallback((next: AppLockConfig | null) => {
@@ -482,7 +517,7 @@ export default function App() {
       pagesCrawledCount: number,
       signal: AbortSignal,
       includeRetryable = false,
-      maxLinksToResolve = 80,
+      maxLinksToResolve: number | null = DEFAULT_CRAWL_LIMITS.maxLinksToResolve,
       background = false
     ): Promise<MediaItem[]> => {
       let currentLibrary = initialSourceLibrary;
@@ -617,7 +652,26 @@ export default function App() {
       let sourceLibrary = mediaListRef.current.filter((m) => m.sourceId === source.id);
       let discoveredCats: SiteCategory[] = [];
       let visitedUrls: string[] = [source.url];
+      let seenStreamUrls: string[] = [];
+      let seedRemainingQueue: string[] = [];
       let pagesCrawledCount = 0;
+
+      const limits = crawlLimitsRef.current;
+      const maxPagesBudget = isBackground
+        ? Math.min(limits.maxPagesPerSync ?? 60, 60)
+        : limits.maxPagesPerSync === null
+        ? Infinity
+        : limits.maxPagesPerSync;
+      const maxCategoryBudget = isBackground
+        ? limits.maxCategories === null
+          ? 24
+          : Math.min(limits.maxCategories, 24)
+        : limits.maxCategories;
+      const maxLinksBudget = isBackground
+        ? limits.maxLinksToResolve === null
+          ? 60
+          : Math.min(limits.maxLinksToResolve, 60)
+        : limits.maxLinksToResolve;
 
       setSyncProgress({
         sourceId: source.id,
@@ -640,13 +694,14 @@ export default function App() {
       try {
         const routing = getEffectiveRoutingParams(vpnConfigRef.current);
         // STAGE 1: Discover ALL categories on the website first
+        const seedBatchMax = Math.max(1, Math.min(isBackground ? 4 : 6, maxPagesBudget));
         const data = await runScraperRequest(
           {
             url: source.url,
             deepCrawl: true,
             mp4Only: !isNativeAndroidApp(),
             includeCatalog: true,
-            maxPagesInBatch: isBackground ? 4 : 6,
+            maxPagesInBatch: seedBatchMax,
             timeoutMs: getEffectiveScraperTimeoutMs(activeScraperConfigRef.current),
             userAgent: routing.userAgent,
             dohProvider: routing.dohProvider,
@@ -681,6 +736,12 @@ export default function App() {
         if (Array.isArray(data.visitedUrls)) {
           visitedUrls = Array.from(new Set([...visitedUrls, ...data.visitedUrls]));
         }
+        if (Array.isArray(data.seenStreamUrls)) {
+          seenStreamUrls = Array.from(new Set([...seenStreamUrls, ...data.seenStreamUrls])).slice(-2500);
+        }
+        if (Array.isArray(data.remainingQueue)) {
+          seedRemainingQueue = data.remainingQueue.slice(0, 400);
+        }
 
         const mapCats = (raw: SiteCategory[] | undefined): SiteCategory[] =>
           Array.isArray(raw)
@@ -694,14 +755,15 @@ export default function App() {
 
         discoveredCats = mergeDiscoveredCategories([], mapCats(data.siteCategories));
 
-        // Follow up to 2 category/playlist hub index pages if found to ensure complete category list
+        // Follow category/playlist hub index pages if found to ensure complete category list
         const hubRe = /\/(?:categories|playlists|genres|channels|collections|browse|topics)(?:\/|$)/i;
+        const hubLimit = maxCategoryBudget === null ? 6 : Math.min(6, Math.max(2, maxCategoryBudget));
         const hubCandidates = discoveredCats
           .filter((c) => c.url && hubRe.test(c.url) && !visitedUrls.includes(c.url))
-          .slice(0, 2);
+          .slice(0, hubLimit);
 
         for (const hub of hubCandidates) {
-          if (stopFlagRef.current) break;
+          if (stopFlagRef.current || pagesCrawledCount >= maxPagesBudget) break;
           try {
             const hubData = await runScraperRequest(
               {
@@ -722,7 +784,7 @@ export default function App() {
               : typeof hubData.pagesCrawledCount === 'number'
               ? hubData.pagesCrawledCount
               : 1;
-            visitedUrls = Array.from(new Set([...visitedUrls, hub.url, ...(hubData.visitedUrls || [])]));
+            visitedUrls = Array.from(new Set([...visitedUrls, hub.url, ...(hubData.visitedUrls || [])])).slice(-1500);
             if (Array.isArray(hubData.siteCategories)) {
               discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(hubData.siteCategories));
             }
@@ -752,23 +814,165 @@ export default function App() {
           setSiteCategories((prev) => mergeDiscoveredCategories(prev, discoveredCats));
         }
 
-        // STAGE 2: Scan pages & collect video titles, thumbnails, and video previews inside each category
-        const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, isBackground ? 12 : 24);
+        // STAGE 2: Scan pages & collect video titles, thumbnails, and video previews inside each category (unlimited by default)
+        const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, maxCategoryBudget);
 
         for (let i = 0; i < catsToLoad.length; i++) {
-          if (stopFlagRef.current) break;
+          if (stopFlagRef.current || pagesCrawledCount >= maxPagesBudget) break;
           if (isBackground && activeMediaRef.current) break;
           const cat = catsToLoad[i];
+          const remainingBudget = Number.isFinite(maxPagesBudget)
+            ? Math.max(0, maxPagesBudget - pagesCrawledCount)
+            : 12;
+          if (remainingBudget <= 0) break;
+
+          const remainingCats = Math.max(1, catsToLoad.length - i);
+          const targetPagesForCat = isBackground
+            ? Math.min(2, remainingBudget)
+            : Math.max(1, Math.min(12, Math.ceil(remainingBudget / remainingCats)));
+
+          let catPagesDone = 0;
+          let catQueue: string[] | undefined;
+          let catVisited: string[] | undefined;
+          let catSeenStreams: string[] | undefined;
+          let catItemCount = 0;
+
+          while (catPagesDone < targetPagesForCat && pagesCrawledCount < maxPagesBudget) {
+            if (stopFlagRef.current) break;
+            if (isBackground && activeMediaRef.current) break;
+            const batchCap = Math.max(
+              1,
+              Math.min(
+                isBackground ? 2 : 6,
+                targetPagesForCat - catPagesDone,
+                Number.isFinite(maxPagesBudget) ? maxPagesBudget - pagesCrawledCount : 6
+              )
+            );
+            const libStats = computeLibraryStats(sourceLibrary);
+
+            setSyncProgress({
+              sourceId: source.id,
+              sourceName: source.name,
+              step: 2,
+              stage: `${isBackground ? 'Auto-updating' : '2/3 Scanning pages & video titles'} (${i + 1}/${catsToLoad.length}): ${cat.name}`,
+              pagesCrawled: pagesCrawledCount,
+              categoriesFound: discoveredCats.length,
+              loadedCategories: i,
+              totalCategories: catsToLoad.length,
+              videosFound: libStats.totalTitles,
+              thumbnailsFound: libStats.withThumbnails,
+              previewsFound: libStats.withPreviews,
+              linksAttached: libStats.playLinksAttached,
+              linksTotal: 0,
+            });
+
+            try {
+              const catRouting = getEffectiveRoutingParams(vpnConfigRef.current);
+              const catData = await runScraperRequest(
+                {
+                  url: cat.url,
+                  deepCrawl: true,
+                  categoryPagesOnly: true,
+                  mp4Only: !isNativeAndroidApp(),
+                  includeCatalog: true,
+                  maxPagesInBatch: batchCap,
+                  ...(catQueue && catQueue.length > 0 ? { queueUrls: catQueue } : {}),
+                  ...(catVisited && catVisited.length > 0 ? { visitedUrls: catVisited } : {}),
+                  ...(catSeenStreams && catSeenStreams.length > 0 ? { seenStreamUrls: catSeenStreams } : {}),
+                  timeoutMs: getEffectiveScraperTimeoutMs(activeScraperConfigRef.current),
+                  userAgent: catRouting.userAgent,
+                  dohProvider: catRouting.dohProvider,
+                  proxyUrl: catRouting.proxyUrl,
+                },
+                signal
+              );
+              if (!catData?.success) break;
+
+              const crawledNow = Array.isArray(catData.pagesCrawled)
+                ? catData.pagesCrawled.length
+                : typeof catData.pagesCrawledCount === 'number'
+                ? catData.pagesCrawledCount
+                : 1;
+              pagesCrawledCount += crawledNow;
+              catPagesDone += Math.max(1, crawledNow);
+
+              if (Array.isArray(catData.visitedUrls)) {
+                catVisited = catData.visitedUrls.slice(-1500);
+                visitedUrls = Array.from(new Set([...visitedUrls, ...catData.visitedUrls])).slice(-1500);
+              }
+              if (Array.isArray(catData.seenStreamUrls)) {
+                catSeenStreams = catData.seenStreamUrls.slice(-2500);
+                seenStreamUrls = Array.from(new Set([...seenStreamUrls, ...catData.seenStreamUrls])).slice(-2500);
+              }
+              if (Array.isArray(catData.siteCategories)) {
+                discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(catData.siteCategories));
+              }
+
+              const catItems = applyCategoryRulesToItems(
+                filterVideoOnlyItems(
+                  (Array.isArray(catData.items) ? catData.items : []).map((item: MediaItem) => ({
+                    ...item,
+                    playLinkAttached: item.sourceKind !== 'catalog',
+                    siteCategory: item.siteCategory || cat.name,
+                    siteCategoryUrl: item.siteCategoryUrl || cat.url,
+                    sourceId: source.id,
+                    sourceName: source.name,
+                  }))
+                ),
+                activeScraperConfigRef.current
+              );
+              catItemCount += catItems.length;
+
+              if (catItems.length > 0) {
+                sourceLibrary = dedupeVideoItems(sourceLibrary, catItems);
+                setMediaList((prev) => dedupeVideoItems(prev, catItems));
+              }
+
+              setSiteCategories((prev) =>
+                mergeDiscoveredCategories(prev, discoveredCats).map((c) =>
+                  c.sourceId === source.id && c.slug === cat.slug
+                    ? { ...c, itemCount: Math.max(c.itemCount, catItemCount) }
+                    : c
+                )
+              );
+
+              if (catData.hasMore && Array.isArray(catData.remainingQueue) && catData.remainingQueue.length > 0) {
+                catQueue = catData.remainingQueue.slice(0, 400);
+              } else {
+                break;
+              }
+            } catch (err) {
+              if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+                throw err;
+              }
+              break;
+            }
+          }
+        }
+
+        // STAGE 2b: Continue draining remaining site pagination up to maxPagesBudget
+        while (
+          !stopFlagRef.current &&
+          !(isBackground && activeMediaRef.current) &&
+          pagesCrawledCount < maxPagesBudget &&
+          seedRemainingQueue.length > 0
+        ) {
+          const remaining = Number.isFinite(maxPagesBudget)
+            ? Math.max(0, maxPagesBudget - pagesCrawledCount)
+            : 6;
+          if (remaining <= 0) break;
+          const batchCap = Math.max(1, Math.min(isBackground ? 3 : 6, remaining));
           const libStats = computeLibraryStats(sourceLibrary);
+          const pageTargetLabel = Number.isFinite(maxPagesBudget) ? `${maxPagesBudget}` : '∞';
 
           setSyncProgress({
             sourceId: source.id,
             sourceName: source.name,
             step: 2,
-            stage: `${isBackground ? 'Auto-updating' : '2/3 Scanning pages & video titles'} (${i + 1}/${catsToLoad.length}): ${cat.name}`,
+            stage: `${isBackground ? 'Auto-updating' : '2/3 Crawling more pages'} (${pagesCrawledCount}/${pageTargetLabel})`,
             pagesCrawled: pagesCrawledCount,
             categoriesFound: discoveredCats.length,
-            loadedCategories: i,
+            loadedCategories: catsToLoad.length,
             totalCategories: catsToLoad.length,
             videosFound: libStats.totalTitles,
             thumbnailsFound: libStats.withThumbnails,
@@ -778,64 +982,75 @@ export default function App() {
           });
 
           try {
-            const catRouting = getEffectiveRoutingParams(vpnConfigRef.current);
-            const catData = await runScraperRequest(
+            const pageRouting = getEffectiveRoutingParams(vpnConfigRef.current);
+            const nextBatch = await runScraperRequest(
               {
-                url: cat.url,
+                url: source.url,
                 deepCrawl: true,
-                categoryPagesOnly: true,
                 mp4Only: !isNativeAndroidApp(),
                 includeCatalog: true,
-                maxPagesInBatch: isBackground ? 2 : 3,
+                maxPagesInBatch: batchCap,
+                queueUrls: seedRemainingQueue,
+                visitedUrls,
+                seenStreamUrls,
                 timeoutMs: getEffectiveScraperTimeoutMs(activeScraperConfigRef.current),
-                userAgent: catRouting.userAgent,
-                dohProvider: catRouting.dohProvider,
-                proxyUrl: catRouting.proxyUrl,
+                userAgent: pageRouting.userAgent,
+                dohProvider: pageRouting.dohProvider,
+                proxyUrl: pageRouting.proxyUrl,
               },
               signal
             );
-            if (!catData?.success) continue;
 
-            pagesCrawledCount += Array.isArray(catData.pagesCrawled)
-              ? catData.pagesCrawled.length
-              : typeof catData.pagesCrawledCount === 'number'
-              ? catData.pagesCrawledCount
-              : 1;
+            if (!nextBatch?.success) break;
+            const crawledNow = Array.isArray(nextBatch.pagesCrawled)
+              ? nextBatch.pagesCrawled.length
+              : typeof nextBatch.pagesCrawledCount === 'number'
+              ? nextBatch.pagesCrawledCount
+              : 0;
+            if (crawledNow <= 0) break;
+            pagesCrawledCount += crawledNow;
 
-            if (Array.isArray(catData.siteCategories)) {
-              discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(catData.siteCategories));
+            if (Array.isArray(nextBatch.visitedUrls)) {
+              visitedUrls = Array.from(new Set([...visitedUrls, ...nextBatch.visitedUrls])).slice(-1500);
+            }
+            if (Array.isArray(nextBatch.seenStreamUrls)) {
+              seenStreamUrls = Array.from(new Set([...seenStreamUrls, ...nextBatch.seenStreamUrls])).slice(-2500);
+            }
+            if (Array.isArray(nextBatch.siteCategories)) {
+              const newlyFoundCats = mapCats(nextBatch.siteCategories);
+              discoveredCats = mergeDiscoveredCategories(discoveredCats, newlyFoundCats);
+              if (newlyFoundCats.length > 0) {
+                setSiteCategories((prev) => mergeDiscoveredCategories(prev, discoveredCats));
+              }
             }
 
-            const catItems = applyCategoryRulesToItems(
+            const batchItems = applyCategoryRulesToItems(
               filterVideoOnlyItems(
-                (Array.isArray(catData.items) ? catData.items : []).map((item: MediaItem) => ({
-                  ...item,
-                  playLinkAttached: item.sourceKind !== 'catalog',
-                  siteCategory: item.siteCategory || cat.name,
-                  siteCategoryUrl: item.siteCategoryUrl || cat.url,
+                (Array.isArray(nextBatch.items) ? nextBatch.items : []).map((i: MediaItem) => ({
+                  ...i,
+                  playLinkAttached: i.sourceKind !== 'catalog',
                   sourceId: source.id,
                   sourceName: source.name,
                 }))
               ),
               activeScraperConfigRef.current
             );
-
-            if (catItems.length > 0) {
-              sourceLibrary = dedupeVideoItems(sourceLibrary, catItems);
-              setMediaList((prev) => dedupeVideoItems(prev, catItems));
+            if (batchItems.length > 0) {
+              sourceLibrary = dedupeVideoItems(sourceLibrary, batchItems);
+              setMediaList((prev) => dedupeVideoItems(prev, batchItems));
             }
 
-            setSiteCategories((prev) =>
-              mergeDiscoveredCategories(prev, discoveredCats).map((c) =>
-                c.sourceId === source.id && c.slug === cat.slug
-                  ? { ...c, itemCount: Math.max(c.itemCount, catItems.length) }
-                  : c
-              )
-            );
-          } catch (err) {
-            if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+            if (nextBatch.hasMore && Array.isArray(nextBatch.remainingQueue) && nextBatch.remainingQueue.length > 0) {
+              seedRemainingQueue = nextBatch.remainingQueue.slice(0, 400);
+            } else {
+              seedRemainingQueue = [];
               break;
             }
+          } catch (err) {
+            if (stopFlagRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+              throw err;
+            }
+            break;
           }
         }
 
@@ -848,7 +1063,7 @@ export default function App() {
             pagesCrawledCount,
             signal,
             false,
-            isBackground ? 35 : 80,
+            maxLinksBudget,
             isBackground
           );
         }
@@ -941,7 +1156,7 @@ export default function App() {
     const dueSources = findSourcesDueForAutoUpdate(
       savedSourcesRef.current,
       Date.now(),
-      DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+      autoUpdateIntervalMinutesRef.current * 60_000,
       lastAutoCheckMapRef.current
     );
     if (dueSources.length === 0) return;
@@ -972,7 +1187,7 @@ export default function App() {
 
     const periodicTimer = setInterval(() => {
       void checkAndAutoUpdateSources();
-    }, 60_000);
+    }, 30_000);
 
     const onVisibilityOrOnline = () => {
       if (typeof document === 'undefined' || !document.hidden) {
@@ -989,7 +1204,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityOrOnline);
       window.removeEventListener('online', onVisibilityOrOnline);
     };
-  }, [isUnlocked, autoUpdateEnabled, savedSources.length, checkAndAutoUpdateSources]);
+  }, [isUnlocked, autoUpdateEnabled, autoUpdateIntervalMinutes, savedSources.length, checkAndAutoUpdateSources]);
 
   // If background sync was waiting while the user watched a video, run due check once the player closes
   useEffect(() => {
@@ -1017,7 +1232,8 @@ export default function App() {
           source.categoryCount,
           source.pagesScanned ?? 0,
           signal,
-          true
+          true,
+          crawlLimitsRef.current.maxLinksToResolve
         );
         const finalStats = computeLibraryStats(sourceLibrary);
         setSavedSources((prev) =>
@@ -1614,7 +1830,7 @@ export default function App() {
                         Your video library, organized automatically
                       </h1>
                       <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-lg">
-                        Save up to 3 websites and every video category loads automatically into clean, browsable rows — ready to watch in one place.
+                        Save up to {MAX_SAVED_SOURCES} websites and every video category loads automatically into clean, browsable rows — ready to watch in one place.
                       </p>
                     </div>
 
@@ -1654,7 +1870,7 @@ export default function App() {
                     </form>
 
                     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs sm:text-sm text-slate-300">
-                      <span>Up to 3 websites</span>
+                      <span>Up to {MAX_SAVED_SOURCES} websites</span>
                       <span aria-hidden="true" className="text-slate-600">·</span>
                       <span>Auto-loads all categories</span>
                       <span aria-hidden="true" className="text-slate-600">·</span>
@@ -1927,7 +2143,7 @@ export default function App() {
         />
       )}
 
-      {/* 3-Website Saved Sources Manager Drawer */}
+      {/* 5-Website Saved Sources Manager Drawer */}
       <SourcesDrawerModal
         isOpen={isSourcesOpen}
         onClose={() => setIsSourcesOpen(false)}
@@ -1964,6 +2180,11 @@ export default function App() {
         onPlayDirectStream={handlePlayDirectStream}
         autoUpdateEnabled={autoUpdateEnabled}
         onToggleAutoUpdate={handleToggleAutoUpdate}
+        autoUpdateIntervalMinutes={autoUpdateIntervalMinutes}
+        onUpdateAutoUpdateInterval={handleUpdateAutoUpdateInterval}
+        crawlLimits={crawlLimits}
+        onUpdateCrawlLimits={handleUpdateCrawlLimits}
+        onResetCrawlLimits={handleResetCrawlLimits}
         activeScraperConfig={activeScraperConfig}
         onOpenGitHubConfig={() => {
           setIsSourcesOpen(false);

@@ -38,6 +38,7 @@ import {
 } from '../services/githubStreamingCatalog.ts';
 import { apiUrl, safeParseJsonResponse } from '../utils/apiClient.ts';
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
+import { MAX_SAVED_SOURCES } from '../utils/sourceManager.ts';
 
 interface GitHubConfigModalProps {
   isOpen: boolean;
@@ -85,7 +86,7 @@ export const GitHubConfigModal: React.FC<GitHubConfigModalProps> = ({
   onPlayStream,
   onAddDiscoveredSource,
   savedSourceCount = 0,
-  maxSources = 3,
+  maxSources = MAX_SAVED_SOURCES,
   initialAnalysis = null,
   onClearInitialAnalysis,
 }) => {

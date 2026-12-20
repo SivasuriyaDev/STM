@@ -765,7 +765,9 @@ export function classifyExtractedLink(
  * 3) Homepage OTT-style section headings (<h2-h4>) linked to playlists/categories
  * 4) JSON-LD ItemList / MusicPlaylist / VideoGallery / BreadcrumbList structured data
  */
-export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCategories = 40): SiteCategory[] {
+export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCategories = 0): SiteCategory[] {
+  const effectiveMaxCategories =
+    maxCategories <= 0 || !Number.isFinite(maxCategories) ? Infinity : Math.floor(maxCategories);
   const categories: SiteCategory[] = [];
   if (!rawHtml || typeof rawHtml !== 'string') return categories;
 
@@ -784,7 +786,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   const seenSlugs = new Set<string>();
   const seenUrls = new Set<string>();
   const addCategory = (rawName: string, targetUrl: string, source: SiteCategory['source']) => {
-    if (categories.length >= maxCategories) return;
+    if (categories.length >= effectiveMaxCategories) return;
     const name = normalizeCategoryName(rawName);
     if (!name) return;
     const slug = slugifyCategory(name);
@@ -816,12 +818,12 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   const jsonLdRe = /<script\b[^>]*type=["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi;
   let jMatch: RegExpExecArray | null;
   let jsonCount = 0;
-  while ((jMatch = jsonLdRe.exec(rawHtml)) !== null && jsonCount < 10 && categories.length < maxCategories) {
+  while ((jMatch = jsonLdRe.exec(rawHtml)) !== null && jsonCount < 10 && categories.length < effectiveMaxCategories) {
     jsonCount++;
     try {
       const parsed = JSON.parse((jMatch[1] || '').trim());
       const visitList = (node: unknown, depth = 0) => {
-        if (!node || depth > 5 || categories.length >= maxCategories) return;
+        if (!node || depth > 5 || categories.length >= effectiveMaxCategories) return;
         if (Array.isArray(node)) {
           for (const el of node.slice(0, 30)) visitList(el, depth + 1);
           return;
@@ -860,7 +862,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   // Pass 1: Explicit taxonomy/playlist URLs anywhere on the page (path OR query params)
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let aMatch: RegExpExecArray | null;
-  while ((aMatch = anchorRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((aMatch = anchorRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const attrs = aMatch[1] || '';
     const inner = aMatch[2] || '';
     const href = extractAttr(attrs, 'href');
@@ -891,7 +893,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   // Pass 2: Links inside <nav>, <aside>, or menu/category/genre/playlist containers
   const navContainerRe = /<(nav|aside|ul|div)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
   let nMatch: RegExpExecArray | null;
-  while ((nMatch = navContainerRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((nMatch = navContainerRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const tag = nMatch[1].toLowerCase();
     const attrs = nMatch[2] || '';
     const body = nMatch[3] || '';
@@ -902,7 +904,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
 
     const innerAnchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
     let iaMatch: RegExpExecArray | null;
-    while ((iaMatch = innerAnchorRe.exec(body)) !== null && categories.length < maxCategories) {
+    while ((iaMatch = innerAnchorRe.exec(body)) !== null && categories.length < effectiveMaxCategories) {
       const aAttrs = iaMatch[1] || '';
       const aInner = iaMatch[2] || '';
       // Skip card links containing thumbnails/headings inside nav-like wrappers
@@ -936,12 +938,12 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   // Pass 2b: Category/playlist <select><option value="/category/..."> dropdowns
   const selectRe = /<select\b([^>]*)>([\s\S]*?)<\/select>/gi;
   let selMatch: RegExpExecArray | null;
-  while ((selMatch = selectRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((selMatch = selectRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const selAttrs = `${extractAttr(selMatch[1], 'name') || ''} ${extractAttr(selMatch[1], 'id') || ''} ${extractAttr(selMatch[1], 'class') || ''} ${extractAttr(selMatch[1], 'aria-label') || ''}`;
     const isCatSelect = /\b(?:cat|category|categories|genre|playlist|channel|filter|archive|sort)\b/i.test(selAttrs);
     const optionRe = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
     let optMatch: RegExpExecArray | null;
-    while ((optMatch = optionRe.exec(selMatch[2])) !== null && categories.length < maxCategories) {
+    while ((optMatch = optionRe.exec(selMatch[2])) !== null && categories.length < effectiveMaxCategories) {
       const val = extractAttr(optMatch[1], 'value');
       if (!val || val.startsWith('#') || val === '-1' || val === '0') continue;
       const resolved = resolveSafeHttpUrl(val, effectiveBase);
@@ -960,7 +962,7 @@ export function extractSiteCategories(rawHtml: string, baseUrl: string, maxCateg
   // Pass 2c: Section headings (<h2>-<h4>) containing playlist/category links or adjacent "View all" links
   const headingWithLinkRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>(?:\s*<a\b([^>]+)>([\s\S]*?)<\/a>)?/gi;
   let hMatch: RegExpExecArray | null;
-  while ((hMatch = headingWithLinkRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((hMatch = headingWithLinkRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const hInner = hMatch[2] || '';
     const inlineAnchor = /<a\b([^>]+)>([\s\S]*?)<\/a>/i.exec(hInner);
     const rawHref = inlineAnchor ? extractAttr(inlineAnchor[1], 'href') : (hMatch[3] ? extractAttr(hMatch[3], 'href') : undefined);

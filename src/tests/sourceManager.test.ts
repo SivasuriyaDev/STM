@@ -17,13 +17,30 @@ import {
   buildCategoryShelves,
   groupShelvesBySource,
   AUTO_UPDATE_STORAGE_KEY,
+  AUTO_UPDATE_INTERVAL_STORAGE_KEY,
+  DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES,
+  MAX_AUTO_UPDATE_INTERVAL_MINUTES,
+  AUTO_UPDATE_INTERVAL_PRESETS,
   DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  sanitizeAutoUpdateIntervalMinutes,
   loadStoredAutoUpdateEnabled,
+  loadStoredAutoUpdateIntervalMinutes,
   saveStoredAutoUpdateEnabled,
+  saveStoredAutoUpdateIntervalMinutes,
+  formatAutoUpdateIntervalLabel,
   findSourcesDueForAutoUpdate,
   shouldRunBackgroundAutoUpdate,
   formatRelativeSyncTime,
+  DEFAULT_MAX_PAGES_PER_SYNC,
+  DEFAULT_MAX_LINKS_TO_RESOLVE,
+  MAX_CUSTOM_CRAWL_LIMIT,
+  CRAWL_LIMITS_STORAGE_KEY,
+  DEFAULT_CRAWL_LIMITS,
+  sanitizeCrawlLimitsConfig,
+  loadStoredCrawlLimits,
+  saveStoredCrawlLimits,
 } from '../utils/sourceManager.ts';
+import { extractSiteCategories } from '../security/htmlSanitizer.ts';
 import { MediaItem, SiteCategory } from '../types/index.ts';
 
 function makeVideo(overrides: Partial<MediaItem>): MediaItem {
@@ -67,15 +84,18 @@ test('normalizeSourceUrl accepts public domains, blocks unsafe schemes and priva
   assert.equal(normalizeSourceUrl('').valid, false);
 });
 
-test('canAddSource enforces 3-website limit and blocks duplicate hosts', () => {
-  assert.equal(MAX_SAVED_SOURCES, 3);
+test('canAddSource enforces 5-website limit and blocks duplicate hosts', () => {
+  assert.equal(MAX_SAVED_SOURCES, 5);
   const s1 = createSavedSource('https://site1.org/', 'site1.org');
   const s2 = createSavedSource('https://site2.org/', 'site2.org');
   const s3 = createSavedSource('https://site3.org/', 'site3.org');
+  const s4 = createSavedSource('https://site4.org/', 'site4.org');
+  const s5 = createSavedSource('https://site5.org/', 'site5.org');
 
   assert.equal(canAddSource([s1], 'https://www.site1.org/', 'site1.org').allowed, false);
   assert.equal(canAddSource([s1, s2], 'https://site3.org/', 'site3.org').allowed, true);
-  assert.equal(canAddSource([s1, s2, s3], 'https://site4.org/', 'site4.org').allowed, false);
+  assert.equal(canAddSource([s1, s2, s3, s4], 'https://site5.org/', 'site5.org').allowed, true);
+  assert.equal(canAddSource([s1, s2, s3, s4, s5], 'https://site6.org/', 'site6.org').allowed, false);
   assert.equal(deriveSourceLabel('peach.blender.org'), 'Peach');
   assert.equal(deriveSourceLabel('peach.blender.org', 'Blender Hub'), 'Blender Hub');
 });
@@ -564,4 +584,157 @@ test('isGitHubStreamingUrl detects GitHub repos, raw files, and GitHub Pages pla
   assert.equal(isGitHubStreamingUrl('https://evil.github.io.attacker.com/a.m3u'), false);
   assert.equal(isGitHubStreamingUrl('https://github.com/only-owner'), false);
 });
+
+test('DEFAULT_CRAWL_LIMITS expands pages to 150 and categories to unlimited, and sanitizeCrawlLimitsConfig validates manual inputs', () => {
+  assert.equal(DEFAULT_MAX_PAGES_PER_SYNC, 150);
+  assert.equal(DEFAULT_MAX_LINKS_TO_RESOLVE, 150);
+  assert.deepEqual(DEFAULT_CRAWL_LIMITS, {
+    maxPagesPerSync: 150,
+    maxCategories: null,
+    maxLinksToResolve: 150,
+  });
+
+  const normalized = sanitizeCrawlLimitsConfig({
+    maxPagesPerSync: 99999,
+    maxCategories: 'unlimited',
+    maxLinksToResolve: 0,
+  });
+  assert.deepEqual(normalized, {
+    maxPagesPerSync: MAX_CUSTOM_CRAWL_LIMIT,
+    maxCategories: null,
+    maxLinksToResolve: null,
+  });
+
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    },
+  });
+
+  try {
+    assert.deepEqual(loadStoredCrawlLimits(), DEFAULT_CRAWL_LIMITS);
+    saveStoredCrawlLimits({
+      maxPagesPerSync: 320,
+      maxCategories: 48,
+      maxLinksToResolve: null,
+    });
+    assert.ok(store.has(CRAWL_LIMITS_STORAGE_KEY));
+    assert.deepEqual(loadStoredCrawlLimits(), {
+      maxPagesPerSync: 320,
+      maxCategories: 48,
+      maxLinksToResolve: null,
+    });
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
+});
+
+test('planCategoryUrlsToAutoLoad supports unlimited categories (>24) and manual caps', () => {
+  const manyCats: SiteCategory[] = Array.from({ length: 35 }, (_, idx) => ({
+    id: `cat-${idx + 1}`,
+    name: `Category ${idx + 1}`,
+    slug: `category-${idx + 1}`,
+    url: `https://site.org/category/cat-${idx + 1}/`,
+    itemCount: 0,
+    source: 'url' as const,
+  }));
+
+  const unlimitedPlanned = planCategoryUrlsToAutoLoad(manyCats, [], null);
+  assert.equal(unlimitedPlanned.length, 35);
+
+  const defaultPlanned = planCategoryUrlsToAutoLoad(manyCats, []);
+  assert.equal(defaultPlanned.length, 35);
+
+  const cappedPlanned = planCategoryUrlsToAutoLoad(manyCats, [], 24);
+  assert.equal(cappedPlanned.length, 24);
+});
+
+test('planCatalogItemsToResolve accepts null for unlimited play link resolution', () => {
+  const catalogItems: MediaItem[] = Array.from({ length: 165 }, (_, idx) =>
+    makeVideo({
+      id: `cat-${idx + 1}`,
+      sourceId: 's1',
+      sourceKind: 'catalog',
+      siteCategory: `Cat ${(idx % 5) + 1}`,
+      streamUrl: `https://site.org/watch/film-${idx + 1}`,
+      detailPageUrl: `https://site.org/watch/film-${idx + 1}`,
+    })
+  );
+
+  assert.equal(planCatalogItemsToResolve(catalogItems, 's1').length, 150);
+  assert.equal(planCatalogItemsToResolve(catalogItems, 's1', null).length, 165);
+});
+
+test('extractSiteCategories returns more than 60 categories when unlimited default (0) is used', () => {
+  const links = Array.from(
+    { length: 75 },
+    (_, idx) => `<a href="/category/genre-${idx + 1}/">Genre ${idx + 1}</a>`
+  ).join('\n');
+  const html = `<html><body><nav>${links}</nav></body></html>`;
+
+  const extracted = extractSiteCategories(html, 'https://site.org/');
+  assert.equal(extracted.length, 75);
+});
+
+test('auto-update interval setting sanitizes, persists, formats labels, and drives due checks', () => {
+  assert.equal(DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES, 15);
+  assert.ok(AUTO_UPDATE_INTERVAL_PRESETS.includes(60));
+  assert.equal(sanitizeAutoUpdateIntervalMinutes(0), 15);
+  assert.equal(sanitizeAutoUpdateIntervalMinutes(-10), 15);
+  assert.equal(sanitizeAutoUpdateIntervalMinutes('45'), 45);
+  assert.equal(sanitizeAutoUpdateIntervalMinutes(9999), MAX_AUTO_UPDATE_INTERVAL_MINUTES);
+
+  assert.equal(formatAutoUpdateIntervalLabel(5), '5 min');
+  assert.equal(formatAutoUpdateIntervalLabel(60), '1 hr');
+  assert.equal(formatAutoUpdateIntervalLabel(90), '1 hr 30 min');
+  assert.equal(formatAutoUpdateIntervalLabel(1440), '24 hrs');
+
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    },
+  });
+
+  try {
+    assert.equal(loadStoredAutoUpdateIntervalMinutes(), 15);
+    const saved = saveStoredAutoUpdateIntervalMinutes(120);
+    assert.equal(saved, 120);
+    assert.equal(store.get(AUTO_UPDATE_INTERVAL_STORAGE_KEY), '120');
+    assert.equal(loadStoredAutoUpdateIntervalMinutes(), 120);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
+
+  const now = Date.parse('2026-12-19T14:00:00.000Z');
+  const tenMinsAgo = {
+    ...createSavedSource('https://site.org/', 'site.org'),
+    id: 's1',
+    status: 'ready' as const,
+    lastSyncedAt: new Date(now - 10 * 60_000).toISOString(),
+  };
+
+  // Not due under 15m interval, but due under custom 5m interval
+  assert.equal(findSourcesDueForAutoUpdate([tenMinsAgo], now, 15 * 60_000).length, 0);
+  assert.equal(findSourcesDueForAutoUpdate([tenMinsAgo], now, 5 * 60_000).length, 1);
+});
+
+
 

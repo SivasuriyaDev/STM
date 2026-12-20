@@ -2625,7 +2625,8 @@ function classifyExtractedLink(rawUrl, options = {}) {
   }
   return "other";
 }
-function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
+function extractSiteCategories(rawHtml, baseUrl, maxCategories = 0) {
+  const effectiveMaxCategories = maxCategories <= 0 || !Number.isFinite(maxCategories) ? Infinity : Math.floor(maxCategories);
   const categories = [];
   if (!rawHtml || typeof rawHtml !== "string") return categories;
   const sanitized = sanitizeHtml(rawHtml);
@@ -2642,7 +2643,7 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   const seenSlugs = /* @__PURE__ */ new Set();
   const seenUrls = /* @__PURE__ */ new Set();
   const addCategory = (rawName, targetUrl, source) => {
-    if (categories.length >= maxCategories) return;
+    if (categories.length >= effectiveMaxCategories) return;
     const name = normalizeCategoryName(rawName);
     if (!name) return;
     const slug = slugifyCategory(name);
@@ -2672,12 +2673,12 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   const jsonLdRe = /<script\b[^>]*type=["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi;
   let jMatch;
   let jsonCount = 0;
-  while ((jMatch = jsonLdRe.exec(rawHtml)) !== null && jsonCount < 10 && categories.length < maxCategories) {
+  while ((jMatch = jsonLdRe.exec(rawHtml)) !== null && jsonCount < 10 && categories.length < effectiveMaxCategories) {
     jsonCount++;
     try {
       const parsed = JSON.parse((jMatch[1] || "").trim());
       const visitList = (node, depth = 0) => {
-        if (!node || depth > 5 || categories.length >= maxCategories) return;
+        if (!node || depth > 5 || categories.length >= effectiveMaxCategories) return;
         if (Array.isArray(node)) {
           for (const el of node.slice(0, 30)) visitList(el, depth + 1);
           return;
@@ -2714,7 +2715,7 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   }
   const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let aMatch;
-  while ((aMatch = anchorRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((aMatch = anchorRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const attrs = aMatch[1] || "";
     const inner = aMatch[2] || "";
     const href = extractAttr(attrs, "href");
@@ -2741,7 +2742,7 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   }
   const navContainerRe = /<(nav|aside|ul|div)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
   let nMatch;
-  while ((nMatch = navContainerRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((nMatch = navContainerRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const tag = nMatch[1].toLowerCase();
     const attrs = nMatch[2] || "";
     const body = nMatch[3] || "";
@@ -2750,7 +2751,7 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
     if (body.length > 25e3) continue;
     const innerAnchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
     let iaMatch;
-    while ((iaMatch = innerAnchorRe.exec(body)) !== null && categories.length < maxCategories) {
+    while ((iaMatch = innerAnchorRe.exec(body)) !== null && categories.length < effectiveMaxCategories) {
       const aAttrs = iaMatch[1] || "";
       const aInner = iaMatch[2] || "";
       if (/<img\b|<h[1-5]\b/i.test(aInner)) continue;
@@ -2777,12 +2778,12 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   }
   const selectRe = /<select\b([^>]*)>([\s\S]*?)<\/select>/gi;
   let selMatch;
-  while ((selMatch = selectRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((selMatch = selectRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const selAttrs = `${extractAttr(selMatch[1], "name") || ""} ${extractAttr(selMatch[1], "id") || ""} ${extractAttr(selMatch[1], "class") || ""} ${extractAttr(selMatch[1], "aria-label") || ""}`;
     const isCatSelect = /\b(?:cat|category|categories|genre|playlist|channel|filter|archive|sort)\b/i.test(selAttrs);
     const optionRe = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
     let optMatch;
-    while ((optMatch = optionRe.exec(selMatch[2])) !== null && categories.length < maxCategories) {
+    while ((optMatch = optionRe.exec(selMatch[2])) !== null && categories.length < effectiveMaxCategories) {
       const val = extractAttr(optMatch[1], "value");
       if (!val || val.startsWith("#") || val === "-1" || val === "0") continue;
       const resolved = resolveSafeHttpUrl(val, effectiveBase);
@@ -2800,7 +2801,7 @@ function extractSiteCategories(rawHtml, baseUrl, maxCategories = 40) {
   }
   const headingWithLinkRe = /<h([2-4])\b[^>]*>([\s\S]*?)<\/h\1>(?:\s*<a\b([^>]+)>([\s\S]*?)<\/a>)?/gi;
   let hMatch;
-  while ((hMatch = headingWithLinkRe.exec(sanitized)) !== null && categories.length < maxCategories) {
+  while ((hMatch = headingWithLinkRe.exec(sanitized)) !== null && categories.length < effectiveMaxCategories) {
     const hInner = hMatch[2] || "";
     const inlineAnchor = /<a\b([^>]+)>([\s\S]*?)<\/a>/i.exec(hInner);
     const rawHref = inlineAnchor ? extractAttr(inlineAnchor[1], "href") : hMatch[3] ? extractAttr(hMatch[3], "href") : void 0;
@@ -6545,9 +6546,9 @@ function buildDownloadCheckSummary(items, mp4Only = false) {
   };
 }
 var HARD_MAX_PAGES_PER_BATCH = 8;
-var MAX_QUEUE_SIZE = 200;
-var MAX_VISITED_SIZE = 500;
-var MAX_SEEN_STREAMS = 1e3;
+var MAX_QUEUE_SIZE = 400;
+var MAX_VISITED_SIZE = 1500;
+var MAX_SEEN_STREAMS = 2500;
 var CONCURRENCY = 2;
 function isMediaContentType(contentType) {
   const lower = contentType.toLowerCase();
@@ -6762,7 +6763,7 @@ async function crawlMediaBatch(options) {
         });
         return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
       }
-      const pageCategories = extractSiteCategories(fetchRes.body, fetchRes.finalUrl, 60);
+      const pageCategories = extractSiteCategories(fetchRes.body, fetchRes.finalUrl, 0);
       for (const cat of pageCategories) {
         registerSiteCategory(cat);
       }
@@ -6827,7 +6828,7 @@ async function crawlMediaBatch(options) {
       if (!deepCrawl) {
         return { paginationLinks: [], categoryLinks: [], downloadLinks: [], detailLinks: [], otherLinks: [] };
       }
-      return discoverCrawlLinks(fetchRes.body, fetchRes.finalUrl, visited, 35);
+      return discoverCrawlLinks(fetchRes.body, fetchRes.finalUrl, visited, 60);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Fetch error";
       if (isSeed && msg.startsWith("[SECURITY HARDENING]")) {
@@ -7035,8 +7036,8 @@ var ScraperRateLimiter = class {
     return this.buckets.size;
   }
 };
-var scraperRateLimiter = new ScraperRateLimiter(60, 4);
-var apiRateLimiter = new ScraperRateLimiter(60, 10);
+var scraperRateLimiter = new ScraperRateLimiter(180, 6);
+var apiRateLimiter = new ScraperRateLimiter(240, 12);
 var mediaProxyRateLimiter = new ScraperRateLimiter(600, 16);
 var mediaTranscodeRateLimiter = new ScraperRateLimiter(30, 2);
 
@@ -7768,9 +7769,9 @@ async function startServer() {
         "SecureStream-OTT-Scraper/2.1 (Hardened Sandbox; +https://securestream.internal)",
         256
       );
-      const safeQueue = Array.isArray(queueUrls) ? queueUrls.filter((u) => typeof u === "string" && u.length <= 2048).slice(0, 200) : void 0;
-      const safeVisited = Array.isArray(visitedUrls) ? visitedUrls.filter((u) => typeof u === "string" && u.length <= 2048).slice(0, 500) : void 0;
-      const safeSeenStreams = Array.isArray(seenStreamUrls) ? seenStreamUrls.filter((u) => typeof u === "string" && u.length <= 2048).slice(0, 1e3) : void 0;
+      const safeQueue = Array.isArray(queueUrls) ? queueUrls.filter((u) => typeof u === "string" && u.length <= 2048).slice(0, 400) : void 0;
+      const safeVisited = Array.isArray(visitedUrls) ? visitedUrls.filter((u) => typeof u === "string" && u.length <= 2048).slice(0, 1500) : void 0;
+      const safeSeenStreams = Array.isArray(seenStreamUrls) ? seenStreamUrls.filter((u) => typeof u === "string" && u.length <= 2048).slice(0, 2500) : void 0;
       const resolvedMp4Only = mp4Only !== false;
       const resolvedIncludeCatalog = includeCatalog !== false;
       const resolvedDohProvider = normalizeDohProvider(body.dohProvider);

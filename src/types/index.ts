@@ -119,6 +119,12 @@ export interface SyncProgressState {
   linksTotal: number;
 }
 
+export interface CrawlLimitsConfig {
+  maxPagesPerSync: number | null;
+  maxCategories: number | null;
+  maxLinksToResolve: number | null;
+}
+
 export type OttCategoryHub =
   | 'shows'
   | 'movies'

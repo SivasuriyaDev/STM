@@ -1,9 +1,74 @@
-import { CategoryShelf, MediaItem, SavedWebsiteSource, SiteCategory, SourceShelfGroup } from '../types/index.ts';
+import { CategoryShelf, CrawlLimitsConfig, MediaItem, SavedWebsiteSource, SiteCategory, SourceShelfGroup } from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl, stripTrackingQueryParams } from './safeUrl.ts';
 import { ensureItemEpisodeMetadata, sortEpisodesNaturally } from './episodeOrganizer.ts';
 import { classifyCategoryShelf, compareCategoryShelves } from './categoryTaxonomy.ts';
 
-export const MAX_SAVED_SOURCES = 3;
+export const MAX_SAVED_SOURCES = 5;
+export const DEFAULT_MAX_PAGES_PER_SYNC = 150;
+export const DEFAULT_MAX_LINKS_TO_RESOLVE = 150;
+export const MAX_CUSTOM_CRAWL_LIMIT = 2000;
+export const CRAWL_LIMITS_STORAGE_KEY = 'securestream_crawl_limits_v1';
+
+export const DEFAULT_CRAWL_LIMITS: CrawlLimitsConfig = {
+  maxPagesPerSync: DEFAULT_MAX_PAGES_PER_SYNC,
+  maxCategories: null,
+  maxLinksToResolve: DEFAULT_MAX_LINKS_TO_RESOLVE,
+};
+
+function sanitizeLimitValue(
+  raw: unknown,
+  fallback: number | null,
+  maxAllowed = MAX_CUSTOM_CRAWL_LIMIT
+): number | null {
+  if (raw === null) return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return Math.max(1, Math.min(Math.floor(raw), maxAllowed));
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed || trimmed === 'unlimited' || trimmed === 'null' || trimmed === '0') {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(1, Math.min(Math.floor(parsed), maxAllowed));
+    }
+  }
+  return fallback;
+}
+
+export function sanitizeCrawlLimitsConfig(raw: unknown): CrawlLimitsConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_CRAWL_LIMITS };
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    maxPagesPerSync: sanitizeLimitValue(obj.maxPagesPerSync, DEFAULT_CRAWL_LIMITS.maxPagesPerSync),
+    maxCategories: sanitizeLimitValue(obj.maxCategories, DEFAULT_CRAWL_LIMITS.maxCategories),
+    maxLinksToResolve: sanitizeLimitValue(obj.maxLinksToResolve, DEFAULT_CRAWL_LIMITS.maxLinksToResolve),
+  };
+}
+
+export function loadStoredCrawlLimits(): CrawlLimitsConfig {
+  try {
+    const raw = localStorage.getItem(CRAWL_LIMITS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_CRAWL_LIMITS };
+    return sanitizeCrawlLimitsConfig(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_CRAWL_LIMITS };
+  }
+}
+
+export function saveStoredCrawlLimits(config: CrawlLimitsConfig): CrawlLimitsConfig {
+  const clean = sanitizeCrawlLimitsConfig(config);
+  try {
+    localStorage.setItem(CRAWL_LIMITS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage errors
+  }
+  return clean;
+}
 
 export function toCategorySlug(name: string): string {
   return name
@@ -535,10 +600,14 @@ function appendRoundRobinByCategory(
 export function planCatalogItemsToResolve(
   items: MediaItem[],
   sourceId: string,
-  maxToResolve = 30,
+  maxToResolve: number | null = DEFAULT_MAX_LINKS_TO_RESOLVE,
   includeRetryable = false
 ): MediaItem[] {
-  if (maxToResolve <= 0) return [];
+  const effectiveMax =
+    maxToResolve === null || !Number.isFinite(maxToResolve)
+      ? Number.MAX_SAFE_INTEGER
+      : Math.floor(maxToResolve);
+  if (effectiveMax <= 0) return [];
   const sourceVideos = filterVideoOnlyItems(items).filter((item) => item.sourceId === sourceId);
 
   const candidates = sourceVideos.filter(
@@ -549,13 +618,13 @@ export function planCatalogItemsToResolve(
 
   const planned: MediaItem[] = [];
   const seenIds = new Set<string>();
-  appendRoundRobinByCategory(candidates, planned, seenIds, maxToResolve);
+  appendRoundRobinByCategory(candidates, planned, seenIds, effectiveMax);
 
-  if (includeRetryable && planned.length < maxToResolve) {
+  if (includeRetryable && planned.length < effectiveMax) {
     const retryPool = sourceVideos.filter(
       (item) => !seenIds.has(item.id) && item.sourceKind !== 'catalog' && isRetryableMediaLink(item)
     );
-    appendRoundRobinByCategory(retryPool, planned, seenIds, maxToResolve);
+    appendRoundRobinByCategory(retryPool, planned, seenIds, effectiveMax);
   }
 
   return planned;
@@ -644,8 +713,12 @@ function normalizeUrlKey(raw: string): string {
 export function planCategoryUrlsToAutoLoad(
   categories: SiteCategory[],
   alreadyVisitedUrls: string[],
-  maxCategories = 18
+  maxCategories: number | null = null
 ): SiteCategory[] {
+  const effectiveMax =
+    maxCategories === null || maxCategories <= 0 || !Number.isFinite(maxCategories)
+      ? Infinity
+      : Math.floor(maxCategories);
   const visited = new Set(alreadyVisitedUrls.map(normalizeUrlKey));
   const queued = new Set<string>();
   const ordered = [...categories].sort((a, b) => {
@@ -655,7 +728,7 @@ export function planCategoryUrlsToAutoLoad(
   const planned: SiteCategory[] = [];
 
   for (const cat of ordered) {
-    if (planned.length >= maxCategories) break;
+    if (planned.length >= effectiveMax) break;
     if (!cat.url || cat.source === 'section') continue;
     if (!/^https?:\/\//i.test(cat.url)) continue;
     const key = normalizeUrlKey(cat.url);
@@ -826,8 +899,59 @@ export function groupShelvesBySource(
 }
 
 export const AUTO_UPDATE_STORAGE_KEY = 'securestream_auto_update_enabled_v1';
-export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = 15 * 60 * 1000;
+export const AUTO_UPDATE_INTERVAL_STORAGE_KEY = 'securestream_auto_update_interval_minutes_v1';
+export const DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES = 15;
+export const MIN_AUTO_UPDATE_INTERVAL_MINUTES = 1;
+export const MAX_AUTO_UPDATE_INTERVAL_MINUTES = 1440;
+export const AUTO_UPDATE_INTERVAL_PRESETS = [5, 15, 30, 60, 180, 720, 1440] as const;
+export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES * 60 * 1000;
 export const AUTO_UPDATE_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function sanitizeAutoUpdateIntervalMinutes(raw: unknown): number {
+  const numeric = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES;
+  }
+  return Math.max(
+    MIN_AUTO_UPDATE_INTERVAL_MINUTES,
+    Math.min(Math.floor(numeric), MAX_AUTO_UPDATE_INTERVAL_MINUTES)
+  );
+}
+
+export function loadStoredAutoUpdateIntervalMinutes(): number {
+  try {
+    const raw = localStorage.getItem(AUTO_UPDATE_INTERVAL_STORAGE_KEY);
+    if (!raw) return DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES;
+    return sanitizeAutoUpdateIntervalMinutes(raw);
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES;
+}
+
+export function saveStoredAutoUpdateIntervalMinutes(minutes: number): number {
+  const clean = sanitizeAutoUpdateIntervalMinutes(minutes);
+  try {
+    localStorage.setItem(AUTO_UPDATE_INTERVAL_STORAGE_KEY, String(clean));
+  } catch {
+    // Ignore storage errors
+  }
+  return clean;
+}
+
+export function formatAutoUpdateIntervalLabel(minutes: number): string {
+  const safe = sanitizeAutoUpdateIntervalMinutes(minutes);
+  if (safe < 60) {
+    return `${safe} min`;
+  }
+  const hours = Math.floor(safe / 60);
+  const remMins = safe % 60;
+  const hourUnit = hours === 1 ? 'hr' : 'hrs';
+  if (remMins === 0) {
+    return `${hours} ${hourUnit}`;
+  }
+  return `${hours} ${hourUnit} ${remMins} min`;
+}
 
 export function loadStoredAutoUpdateEnabled(): boolean {
   try {

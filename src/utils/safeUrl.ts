@@ -50,3 +50,52 @@ export function getSafePreviewVideoUrl(item: {
   return '';
 }
 
+const TRACKING_QUERY_KEYS = new Set([
+  'fbclid',
+  'gclid',
+  'gclsrc',
+  'gbraid',
+  'wbraid',
+  'yclid',
+  'msclkid',
+  'dclid',
+  'twclid',
+  'ttclid',
+  'li_fat_id',
+  'igshid',
+  'si',
+  'ref',
+  'ref_src',
+  '_hsenc',
+  '_hsmi',
+  '_ga',
+  '_gl',
+]);
+
+const TRACKING_QUERY_PREFIX_RE = /^(?:utm_|etm_|gad_|mc_|pk_|mtm_|hsa_)/i;
+
+/**
+ * Returns true if a URL query parameter is an ad, analytics, or attribution tracking parameter.
+ */
+export function isTrackingQueryParam(key: string): boolean {
+  const lower = (key || '').trim().toLowerCase();
+  if (!lower) return false;
+  return TRACKING_QUERY_KEYS.has(lower) || TRACKING_QUERY_PREFIX_RE.test(lower);
+}
+
+/**
+ * Removes ad/tracking query parameters from a URL object in-place without reordering remaining params.
+ */
+export function stripTrackingQueryParams(parsed: URL): boolean {
+  const toDelete: string[] = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (isTrackingQueryParam(key)) {
+      toDelete.push(key);
+    }
+  }
+  if (toDelete.length === 0) return false;
+  for (const key of toDelete) {
+    parsed.searchParams.delete(key);
+  }
+  return true;
+}

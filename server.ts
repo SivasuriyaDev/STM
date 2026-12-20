@@ -9,21 +9,27 @@ import {
   sandboxedProxyDrmLicense,
   sanitizeHeaderValue,
   probeDownloadLink,
+  deriveSafeOriginHeader,
 } from './src/security/sandboxedFetcher.ts';
 import {
   formatFileSize,
   isMp4VideoUrlOrFile,
-  extractMediaFromHtml,
-  extractPageVisualMetadata,
-  discoverCrawlLinks,
-  buildDirectMediaItem,
 } from './src/security/htmlSanitizer.ts';
+import { resolvePlayableLinkWithHops } from './src/security/linkPicker.ts';
 import { validateGitHubUrl, validateScraperConfig } from './src/security/githubConfigValidator.ts';
+import {
+  parseGitHubTargetUrl,
+  isValidRepoPlaylistPath,
+  selectCandidateRepoFiles,
+  deriveScraperConfigFromRepoFiles,
+  type RepoFileInput,
+  type RepoMetadataInput,
+} from './src/security/githubRepoIntegrator.ts';
 import { crawlMediaBatch, buildDownloadCheckSummary } from './src/security/multiPageCrawler.ts';
-import { scraperRateLimiter, apiRateLimiter, mediaProxyRateLimiter } from './src/security/rateLimiter.ts';
+import { scraperRateLimiter, apiRateLimiter, mediaProxyRateLimiter, mediaTranscodeRateLimiter } from './src/security/rateLimiter.ts';
 import { securityLogger } from './src/security/securityLogger.ts';
 import { normalizeDohProvider, validateProxyUrlInput, resolveViaDoH } from './src/security/dohResolver.ts';
-import type { MediaItem } from './src/types/index.ts';
+import { sandboxedProbeMediaStream, sandboxedTranscodeMediaStream } from './src/security/mediaTranscoder.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -438,6 +444,67 @@ async function startServer() {
   });
 
   // -------------------------------------------------------------
+  // API ROUTE: SSRF-Hardened Media Format Probe (Magic-Byte Sniff)
+  // -------------------------------------------------------------
+  app.get('/api/media-probe', checkApiRateLimit, async (req: Request, res: Response) => {
+    try {
+      const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      const refererUrl = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+      if (!targetUrl || targetUrl.length > 2048) {
+        return res.status(400).json({ ok: false, error: 'Valid media URL is required' });
+      }
+      const probe = await sandboxedProbeMediaStream(targetUrl, {
+        refererUrl: refererUrl || undefined,
+      });
+      return res.status(200).json(probe);
+    } catch {
+      return res.status(502).json({ ok: false, error: 'Unable to probe media stream' });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: SSRF-Hardened Live Compatibility Transcoder (FFmpeg)
+  // Streams MKV/AVI/WMV/FLV/TS/HEVC/AC3/DTS as browser-safe fMP4 (H.264/AAC)
+  // -------------------------------------------------------------
+  app.get('/api/media-transcode', async (req: Request, res: Response) => {
+    const rateCheck = mediaTranscodeRateLimiter.allowRequest(getClientIp(req));
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec ?? 5));
+      return res.status(429).json({
+        success: false,
+        error: 'RATE_LIMIT_EXCEEDED',
+      });
+    }
+
+    if (!mediaTranscodeRateLimiter.acquireJobSlot()) {
+      return res.status(503).json({
+        success: false,
+        error: 'CONCURRENCY_LIMIT_REACHED',
+        message: 'Compatibility transcoder is busy. Please try again in a moment.',
+      });
+    }
+
+    try {
+      const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      const refererUrl = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+      const rawStart = typeof req.query.start === 'string' ? parseFloat(req.query.start) : 0;
+      if (!targetUrl || targetUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'Valid media URL is required' });
+      }
+      await sandboxedTranscodeMediaStream(targetUrl, req, res, {
+        refererUrl: refererUrl || undefined,
+        startSeconds: Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 0,
+      });
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).end();
+      }
+    } finally {
+      mediaTranscodeRateLimiter.releaseJobSlot();
+    }
+  });
+
+  // -------------------------------------------------------------
   // API ROUTE: Resolve Catalog Content Card to Playable MP4 / Embed
   // -------------------------------------------------------------
   app.post('/api/scraper/resolve-item', checkApiRateLimit, async (req: Request, res: Response) => {
@@ -467,196 +534,54 @@ async function startServer() {
       const fetchRes = await sandboxedFetch(targetUrl.trim(), {
         timeoutMs: 6000,
         maxSizeBytes: 3 * 1024 * 1024,
+        maxRedirects: 6,
         userAgent: safeUserAgent,
         dohProvider: resolvedDohProvider,
         proxyUrl: resolvedProxyUrl,
         stopOnBinaryMedia: true,
       });
 
-      const contentType = String(fetchRes.headers['content-type'] || '');
-      let items: MediaItem[] = [];
-      let pageMeta: { thumbnail?: string; previewVideoUrl?: string; description?: string; title?: string } = {};
-
-      if (
-        fetchRes.isBinaryMedia ||
-        contentType.toLowerCase().startsWith('video/') ||
-        contentType.toLowerCase().startsWith('audio/') ||
-        contentType.toLowerCase().includes('mpegurl') ||
-        contentType.toLowerCase().includes('dash+xml') ||
-        fetchRes.detectedFilename
-      ) {
-        const direct = buildDirectMediaItem(
-          fetchRes.finalUrl,
-          contentType,
-          fetchRes.detectedFilename || '',
-          fetchRes.fileSizeBytes
-        );
-        const allowDirect =
-          !resolvedMp4Only ||
-          direct?.format === 'hls' ||
-          direct?.format === 'dash' ||
-          isMp4VideoUrlOrFile(fetchRes.finalUrl, contentType, fetchRes.detectedFilename || '');
-        if (direct && allowDirect) {
-          items = [direct];
-        }
-      } else if (fetchRes.statusCode < 400) {
-        pageMeta = extractPageVisualMetadata(fetchRes.body, fetchRes.finalUrl);
-        items = extractMediaFromHtml(fetchRes.body, fetchRes.finalUrl, {
-          mp4Only: resolvedMp4Only,
-          includeCatalog: false,
-        });
-
-        // Fallback 1: If strict mp4Only dropped playable HTML5 video formats (webm/m4v/mov/ogv/mkv), include them for click-to-play
-        if (!items.some((i) => i.playMode !== 'external') && resolvedMp4Only) {
-          const fallbackItems = extractMediaFromHtml(fetchRes.body, fetchRes.finalUrl, {
-            mp4Only: false,
-            includeCatalog: false,
-          }).filter(
-            (i) =>
-              i.mediaType === 'video' &&
-              ['mp4', 'hls', 'dash', 'webm', 'm4v', 'mov', 'ogv', 'mkv', 'avi', 'flv', 'ts'].includes(i.format.toLowerCase())
-          );
-          if (fallbackItems.length > 0) {
-            items = fallbackItems;
-          }
-        }
-
-        // Fallback 2: Follow up to 2 1-hop intermediate download/player links when the watch page links to a separate mirror/player page
-        if (items.length === 0) {
-          const discovered = discoverCrawlLinks(fetchRes.body, fetchRes.finalUrl, new Set([fetchRes.finalUrl]), 8);
-          const hopCandidates = [
-            ...discovered.downloadLinks,
-            ...discovered.detailLinks.filter((u) => /\/(?:player|embed|play|watch|download|dl|stream|mirror|file)\b/i.test(u)),
-          ].slice(0, 2);
-
-          if (hopCandidates.length > 0) {
-            let refOrigin = '';
-            try {
-              refOrigin = `${new URL(fetchRes.finalUrl).origin}/`;
-            } catch {}
-            for (const hopUrl of hopCandidates) {
-              try {
-                const hopRes = await sandboxedFetch(hopUrl, {
-                  timeoutMs: 4500,
-                  maxSizeBytes: 2 * 1024 * 1024,
-                  userAgent: safeUserAgent,
-                  dohProvider: resolvedDohProvider,
-                  proxyUrl: resolvedProxyUrl,
-                  customHeaders: refOrigin ? { Referer: refOrigin } : undefined,
-                  stopOnBinaryMedia: true,
-                });
-                const hopCt = String(hopRes.headers['content-type'] || '');
-                if (
-                  hopRes.isBinaryMedia ||
-                  hopCt.toLowerCase().startsWith('video/') ||
-                  hopCt.toLowerCase().includes('mpegurl') ||
-                  hopCt.toLowerCase().includes('dash+xml') ||
-                  hopRes.detectedFilename
-                ) {
-                  const hopDirect = buildDirectMediaItem(
-                    hopRes.finalUrl,
-                    hopCt,
-                    hopRes.detectedFilename || '',
-                    hopRes.fileSizeBytes
-                  );
-                  if (hopDirect && hopDirect.mediaType === 'video') {
-                    items.push(hopDirect);
-                    break;
-                  }
-                } else if (hopRes.statusCode < 400) {
-                  const hopExtracted = extractMediaFromHtml(hopRes.body, hopRes.finalUrl, {
-                    mp4Only: false,
-                    includeCatalog: false,
-                  }).filter((i) => i.mediaType === 'video');
-                  if (hopExtracted.length > 0) {
-                    items.push(...hopExtracted);
-                    break;
-                  }
-                }
-              } catch {
-                // Ignore unreachable 1-hop mirror link
-              }
-            }
-          }
-        }
-
-        // Probe up to 3 MP4 download candidates fast so click-to-play picks a real verified file first
-        const toProbe = items
-          .filter(
-            (i) =>
-              i.sourceKind === 'download' &&
-              i.playMode !== 'external' &&
-              i.verificationStatus === 'unchecked'
-          )
-          .slice(0, 3);
-
-        if (toProbe.length > 0) {
-          const probes = await Promise.all(
-            toProbe.map((item) =>
-              probeDownloadLink(item.streamUrl, {
-                timeoutMs: 3500,
-                userAgent: safeUserAgent,
-                dohProvider: resolvedDohProvider,
-                proxyUrl: resolvedProxyUrl,
-              })
-            )
-          );
-          probes.forEach((probe, idx) => {
-            const item = toProbe[idx];
-            const accepted = probe.isDownloadableFile;
-            item.downloadAvailable = accepted;
-            item.verificationStatus = probe.blocked
-              ? 'blocked'
-              : accepted
-              ? 'verified'
-              : probe.statusCode >= 200 && probe.statusCode < 400
-              ? 'html-page'
-              : 'unreachable';
-            if (accepted && probe.finalUrl) {
-              item.streamUrl = probe.finalUrl;
-              item.playMode = 'direct';
-            }
-            if (probe.fileSizeBytes) {
-              item.fileSizeBytes = probe.fileSizeBytes;
-              item.fileSizeFormatted = formatFileSize(probe.fileSizeBytes);
-            }
+      const resolved = await resolvePlayableLinkWithHops({
+        initialPage: fetchRes,
+        mp4Only: resolvedMp4Only,
+        maxHops: 4,
+        maxFetches: 7,
+        totalBudgetMs: 11500,
+        fetchPage: (hopUrl, refererUrl) => {
+          const refOrigin = deriveSafeOriginHeader(refererUrl);
+          return sandboxedFetch(hopUrl, {
+            timeoutMs: 4200,
+            maxSizeBytes: 2 * 1024 * 1024,
+            maxRedirects: 6,
+            userAgent: safeUserAgent,
+            dohProvider: resolvedDohProvider,
+            proxyUrl: resolvedProxyUrl,
+            customHeaders: refOrigin ? { Referer: refOrigin } : undefined,
+            stopOnBinaryMedia: true,
           });
-        }
-      }
-
-      // Rank best playable item: verified MP4 > direct MP4 > HLS/DASH > browser-native WebM/M4V/MOV > other direct > online-player
-      const rankItem = (i: (typeof items)[number]): number => {
-        if (i.verificationStatus === 'html-page' || i.verificationStatus === 'blocked') return -1;
-        if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 6;
-        if (i.playMode !== 'external' && i.format === 'mp4') return 5;
-        if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 4;
-        if (i.playMode !== 'external' && ['webm', 'm4v', 'mov', 'ogv'].includes(i.format)) return 3;
-        if (i.playMode !== 'external') return 2;
-        if (i.sourceKind === 'online-player') return 1;
-        return 0;
-      };
-      const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
-      const resolvedPageThumb = pageMeta.thumbnail || items.find((i) => i.thumbnail)?.thumbnail;
-      const resolvedPagePreview = pageMeta.previewVideoUrl || items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
-      if (bestItem) {
-        const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail || pageMeta.thumbnail;
-        const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl || pageMeta.previewVideoUrl;
-        if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
-        if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
-        if (!bestItem.description && pageMeta.description) bestItem.description = pageMeta.description;
-      }
+        },
+        probeHead: (probeUrl, refererUrl) =>
+          probeDownloadLink(probeUrl, {
+            timeoutMs: 3200,
+            userAgent: safeUserAgent,
+            dohProvider: resolvedDohProvider,
+            proxyUrl: resolvedProxyUrl,
+            refererUrl,
+          }),
+      });
 
       return res.json({
         success: true,
         resolvedUrl: fetchRes.finalUrl,
         statusCode: fetchRes.statusCode,
-        items,
-        bestItem,
-        pageThumbnail: resolvedPageThumb,
-        pagePreviewVideoUrl: resolvedPagePreview,
-        pageDescription: pageMeta.description,
+        items: resolved.items,
+        bestItem: resolved.bestItem,
+        pageThumbnail: resolved.pageThumbnail,
+        pagePreviewVideoUrl: resolved.pagePreviewVideoUrl,
+        pageDescription: resolved.pageDescription,
+        hopsCount: resolved.hopsVisited.length,
         mp4Only: resolvedMp4Only,
-        downloadCheck: buildDownloadCheckSummary(items, resolvedMp4Only),
+        downloadCheck: buildDownloadCheckSummary(resolved.items, resolvedMp4Only),
       });
     } catch (err: unknown) {
       const rawMsg = err instanceof Error ? err.message : 'Unable to resolve content item safely';
@@ -805,6 +730,254 @@ async function startServer() {
       return res.status(400).json({
         success: false,
         error: isSafeMessage ? rawMsg : 'Failed to fetch configuration from GitHub safely.',
+      });
+    } finally {
+      apiRateLimiter.releaseJobSlot();
+    }
+  });
+
+  // -------------------------------------------------------------
+  // API ROUTE: Automated GitHub Repository / Playlist / Config Analyzer
+  // Accepts repo root, /tree/, /blob/, /raw/, or raw.githubusercontent.com links.
+  // Never executes untrusted code from repositories.
+  // -------------------------------------------------------------
+  app.post('/api/github-repo/analyze', checkApiRateLimit, async (req: Request, res: Response) => {
+    if (!apiRateLimiter.acquireJobSlot()) {
+      return res.status(503).json({
+        success: false,
+        error: 'Too many concurrent GitHub analyses. Please retry shortly.',
+      });
+    }
+
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const githubUrl = typeof body.githubUrl === 'string' ? body.githubUrl : undefined;
+      const rawPreferredPath = typeof body.preferredPlaylistPath === 'string' ? body.preferredPlaylistPath.trim() : '';
+      const preferredPlaylistPath =
+        rawPreferredPath && isValidRepoPlaylistPath(rawPreferredPath) ? rawPreferredPath : undefined;
+
+      if (rawPreferredPath && !preferredPlaylistPath) {
+        return res.status(400).json({ success: false, error: 'Invalid playlist path selected.' });
+      }
+      if (!githubUrl || !githubUrl.trim()) {
+        return res.status(400).json({ success: false, error: 'GitHub link is required.' });
+      }
+      if (githubUrl.length > 2048) {
+        return res.status(400).json({ success: false, error: 'GitHub URL exceeds maximum length.' });
+      }
+
+      const target = parseGitHubTargetUrl(githubUrl.trim());
+      if (!target.isValid || !target.kind || !target.owner || !target.repo || !target.canonicalUrl) {
+        securityLogger.logEvent({
+          type: 'MALICIOUS_CONFIG_REJECTED',
+          severity: 'HIGH',
+          targetUrl: githubUrl.trim(),
+          details: target.error || 'Invalid GitHub target URL',
+          actionTaken: 'BLOCKED',
+        });
+        return res.status(400).json({ success: false, error: target.error || 'Invalid GitHub URL.' });
+      }
+
+      const ghApiHeaders = {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      };
+
+      const fetchRepoMeta = async (): Promise<RepoMetadataInput | undefined> => {
+        try {
+          const metaUrl = `https://api.github.com/repos/${encodeURIComponent(target.owner!)}/${encodeURIComponent(target.repo!)}`;
+          const metaRes = await sandboxedFetch(metaUrl, {
+            timeoutMs: 6000,
+            maxSizeBytes: 128 * 1024,
+            allowedHostnames: ['api.github.com'],
+            customHeaders: ghApiHeaders,
+          });
+          if (metaRes.statusCode === 404) {
+            throw new Error('NOT_FOUND:Repository not found or is private.');
+          }
+          if (metaRes.statusCode === 403 || metaRes.statusCode === 429) {
+            throw new Error('RATE_LIMIT:GitHub API rate limit reached. Try pasting a direct raw/blob file link instead.');
+          }
+          if (metaRes.statusCode < 200 || metaRes.statusCode >= 300) {
+            return undefined;
+          }
+          const json = JSON.parse(metaRes.body) as Record<string, unknown>;
+          return {
+            fullName: typeof json.full_name === 'string' ? json.full_name : `${target.owner}/${target.repo}`,
+            description: typeof json.description === 'string' ? json.description : '',
+            defaultBranch: typeof json.default_branch === 'string' ? json.default_branch : 'main',
+            stars: typeof json.stargazers_count === 'number' ? json.stargazers_count : 0,
+            language: typeof json.language === 'string' ? json.language : '',
+            topics: Array.isArray(json.topics) ? json.topics.filter((t): t is string => typeof t === 'string').slice(0, 12) : [],
+            homepage: typeof json.homepage === 'string' && json.homepage.trim() ? json.homepage.trim() : undefined,
+          };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.startsWith('NOT_FOUND:') || msg.startsWith('RATE_LIMIT:')) {
+            throw err;
+          }
+          return undefined;
+        }
+      };
+
+      const fetchRawFileSafe = async (branch: string, filePath: string): Promise<RepoFileInput | null> => {
+        const isPlaylist = /\.m3u8?$/i.test(filePath);
+        const isJson = /\.json$/i.test(filePath);
+        const encodedPath = filePath.split('/').map((s) => encodeURIComponent(s)).join('/');
+        const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(target.owner!)}/${encodeURIComponent(target.repo!)}/${encodeURIComponent(branch)}/${encodedPath}`;
+        try {
+          const fileRes = await sandboxedFetch(rawUrl, {
+            timeoutMs: 6500,
+            maxSizeBytes: isPlaylist ? 1024 * 1024 : isJson ? 512 * 1024 : 64 * 1024,
+            allowedHostnames: ['raw.githubusercontent.com'],
+          });
+          if (fileRes.statusCode < 200 || fileRes.statusCode >= 300 || !fileRes.body) return null;
+          return { path: filePath, content: fileRes.body };
+        } catch {
+          return null;
+        }
+      };
+
+      const files: RepoFileInput[] = [];
+      let allTreePaths: string[] = [];
+      let repoMeta: RepoMetadataInput | undefined;
+      let resolvedSelectedPath: string | undefined = preferredPlaylistPath;
+
+      if (target.kind === 'github-pages' && target.normalizedRawUrl && target.allowedHost && target.path) {
+        const isPlaylist = /\.m3u8?$/i.test(target.path);
+        const fileRes = await sandboxedFetch(target.normalizedRawUrl, {
+          timeoutMs: 7000,
+          maxSizeBytes: isPlaylist ? 1024 * 1024 : 512 * 1024,
+          allowedHostnames: [target.allowedHost],
+        });
+        if (fileRes.statusCode === 404) {
+          return res.status(404).json({ success: false, error: 'Streaming playlist not found at this GitHub Pages URL.' });
+        }
+        if (fileRes.statusCode < 200 || fileRes.statusCode >= 300) {
+          return res.status(400).json({ success: false, error: `GitHub Pages returned HTTP ${fileRes.statusCode}.` });
+        }
+        files.push({ path: target.path, content: fileRes.body });
+        allTreePaths = [target.path];
+        resolvedSelectedPath = target.path;
+      } else if (target.kind === 'file' && target.normalizedRawUrl && target.path) {
+        const isPlaylist = /\.m3u8?$/i.test(target.path);
+        const isJson = /\.json$/i.test(target.path);
+        const fileRes = await sandboxedFetch(target.normalizedRawUrl, {
+          timeoutMs: 7000,
+          maxSizeBytes: isPlaylist ? 1024 * 1024 : isJson ? 512 * 1024 : 64 * 1024,
+          allowedHostnames: ['raw.githubusercontent.com'],
+        });
+        if (fileRes.statusCode === 404) {
+          return res.status(404).json({ success: false, error: 'GitHub file not found or repository is private.' });
+        }
+        if (fileRes.statusCode < 200 || fileRes.statusCode >= 300) {
+          return res.status(400).json({ success: false, error: `GitHub returned HTTP ${fileRes.statusCode} for this file.` });
+        }
+        files.push({ path: target.path, content: fileRes.body });
+        allTreePaths = [target.path];
+        resolvedSelectedPath = target.path;
+
+        // Best-effort repo metadata lookup (never blocks direct file integration)
+        try {
+          repoMeta = await fetchRepoMeta();
+        } catch {
+          repoMeta = undefined;
+        }
+      } else {
+        repoMeta = await fetchRepoMeta();
+        if (!repoMeta) {
+          return res.status(400).json({
+            success: false,
+            error: 'Could not read repository metadata from GitHub. Verify the link is public and try again.',
+          });
+        }
+
+        const branch = target.branch || repoMeta.defaultBranch || 'main';
+        const treeUrl = `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
+        const treeRes = await sandboxedFetch(treeUrl, {
+          timeoutMs: 6500,
+          maxSizeBytes: 512 * 1024,
+          allowedHostnames: ['api.github.com'],
+          customHeaders: ghApiHeaders,
+        });
+
+        if (treeRes.statusCode === 404) {
+          return res.status(404).json({ success: false, error: `Branch '${branch}' was not found in ${target.owner}/${target.repo}.` });
+        }
+        if (treeRes.statusCode === 403 || treeRes.statusCode === 429) {
+          return res.status(429).json({
+            success: false,
+            error: 'GitHub API rate limit reached. Try pasting a direct raw/blob file link instead.',
+          });
+        }
+        if (treeRes.statusCode >= 200 && treeRes.statusCode < 300) {
+          try {
+            const treeJson = JSON.parse(treeRes.body) as { tree?: Array<{ path?: string; type?: string }> };
+            if (Array.isArray(treeJson.tree)) {
+              allTreePaths = treeJson.tree
+                .filter((n) => n && n.type === 'blob' && typeof n.path === 'string')
+                .map((n) => n.path as string);
+            }
+          } catch {
+            allTreePaths = [];
+          }
+        }
+
+        if (preferredPlaylistPath) {
+          const picked = await fetchRawFileSafe(branch, preferredPlaylistPath);
+          if (!picked) {
+            return res.status(404).json({
+              success: false,
+              error: `Could not load '${preferredPlaylistPath}' from ${target.owner}/${target.repo}.`,
+            });
+          }
+          files.push(picked);
+        } else {
+          const candidates = selectCandidateRepoFiles(allTreePaths, target.path || '', 8);
+          for (let i = 0; i < candidates.length; i += 4) {
+            const batch = candidates.slice(i, i + 4);
+            const fetched = await Promise.all(batch.map((p) => fetchRawFileSafe(branch, p)));
+            for (const item of fetched) {
+              if (item) files.push(item);
+            }
+          }
+          const firstPlaylist = candidates.find((p) => /\.m3u8?$/i.test(p));
+          if (firstPlaylist) resolvedSelectedPath = firstPlaylist;
+        }
+      }
+
+      const analysis = deriveScraperConfigFromRepoFiles({
+        target: {
+          kind: target.kind,
+          owner: target.owner,
+          repo: target.repo,
+          branch: target.branch || repoMeta?.defaultBranch,
+          path: target.path,
+          canonicalUrl: target.canonicalUrl,
+        },
+        repoMeta,
+        files,
+        allTreePaths,
+        selectedPlaylistPath: resolvedSelectedPath,
+      });
+
+      return res.json(analysis);
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : 'GitHub analysis failed';
+      if (rawMsg.startsWith('NOT_FOUND:')) {
+        return res.status(404).json({ success: false, error: rawMsg.replace('NOT_FOUND:', '') });
+      }
+      if (rawMsg.startsWith('RATE_LIMIT:')) {
+        return res.status(429).json({ success: false, error: rawMsg.replace('RATE_LIMIT:', '') });
+      }
+      const isSafeMessage =
+        rawMsg.startsWith('[SECURITY HARDENING]') ||
+        rawMsg.startsWith('[EXECUTION TIMEOUT]') ||
+        rawMsg.startsWith('[RESOURCE EXHAUSTION]') ||
+        rawMsg.startsWith('[SECURITY LIMIT]');
+      return res.status(400).json({
+        success: false,
+        error: isSafeMessage ? rawMsg : 'Failed to inspect GitHub link safely.',
       });
     } finally {
       apiRateLimiter.releaseJobSlot();

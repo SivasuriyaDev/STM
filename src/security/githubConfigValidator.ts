@@ -14,10 +14,13 @@ const MAX_CONFIG_SIZE = 64 * 1024; // 64 KB limit
 
 const ALLOWED_CATEGORIES = new Set<MediaCategory>([
   'Movies & Features',
+  'TV & Web Series',
+  'Anime & Animation',
   'Music & Audio',
   'Action & Sci-Fi',
   'Trailers & Teasers',
   'Documentaries & Tech',
+  'Live & Sports',
   'Shorts & Clips',
 ]);
 

@@ -1371,3 +1371,61 @@ test('extractPageVisualMetadata retrieves detail-page poster, preview clip, and 
   assert.equal(meta.description, 'Explore coral reefs in ultra HD.');
 });
 
+test('extractMediaFromHtml extracts custom <video-player content-src> HLS streams and excludes channel/program hubs from catalog cards', () => {
+  const playerHtml = `
+    <html>
+      <head><title>Embed Stream</title></head>
+      <body>
+        <video-player
+          autoplay
+          playsinline
+          content-src="https://vz-8cf4325c.b-cdn.net/535232ab/playlist.m3u8"
+          cast-src="https://vz-8cf4325c.b-cdn.net/535232ab/playlist.m3u8"
+          poster="https://vz-8cf4325c.b-cdn.net/535232ab/thumbnail.jpg"
+        ></video-player>
+      </body>
+    </html>
+  `;
+  const extracted = extractMediaFromHtml(playerHtml, 'https://player.mediadelivery.net/embed/74500/535232ab', {
+    mp4Only: true,
+    includeCatalog: false,
+  });
+  const hlsItem = extracted.find((i) => i.streamUrl === 'https://vz-8cf4325c.b-cdn.net/535232ab/playlist.m3u8');
+  assert.ok(hlsItem, 'should extract <video-player content-src> HLS stream even in MP4-only mode');
+  assert.equal(hlsItem.format, 'hls');
+  assert.equal(hlsItem.playMode, 'direct');
+
+  const listingHtml = `
+    <html>
+      <head><title>Moondru Mudichu - Sun TV Serial</title></head>
+      <body>
+        <div class="breadcrumbs"><a href="/sun-tv/">Sun TV</a> &raquo; <a href="/sun-tv-programs/">Sun Tv Programs</a></div>
+        <h1>Moondru Mudichu</h1>
+        <article class="featured">
+          <a href="/sun-tv/sun-tv-serial/moondru-mudichu/moondru-mudichu-19-12-2026-sun-tv-serial/">
+            <img src="https://media.example.org/thumbs/mm-19.jpg" alt="Moondru Mudichu 19-12-2026" />
+            <h3>Moondru Mudichu | 19-12-2026 | Sun Tv Serial</h3>
+          </a>
+        </article>
+        <a href="/bigg-boss-voting/">Vote Now</a>
+        <h2>Latest Episodes</h2>
+        <article class="post">
+          <a href="/sun-tv/sun-tv-serial/moondru-mudichu/moondru-mudichu-18-12-2026-sun-tv-serial/">
+            <img src="https://media.example.org/thumbs/mm-18.jpg" alt="Moondru Mudichu 18-12-2026" />
+            <h3>Moondru Mudichu | 18-12-2026 | Sun Tv Serial</h3>
+          </a>
+        </article>
+      </body>
+    </html>
+  `;
+  const catalog = extractCatalogContentItems(listingHtml, 'https://serial.example.org/sun-tv/sun-tv-serial/moondru-mudichu/');
+  const titles = catalog.map((c) => c.title);
+  assert.equal(titles.includes('Sun TV'), false);
+  assert.equal(titles.includes('Sun Tv Programs'), false);
+  assert.equal(titles.includes('Vote Now'), false);
+  assert.equal(catalog.length, 2);
+  assert.equal(catalog[0].siteCategory, 'Moondru Mudichu');
+  assert.equal(catalog[1].siteCategory, 'Latest Episodes');
+});
+
+

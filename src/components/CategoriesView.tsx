@@ -1,11 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ChevronRight, Globe, Plus, Check } from 'lucide-react';
-import { CategoryShelf, MediaItem, SavedWebsiteSource, SourceShelfGroup } from '../types/index.ts';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ChevronRight, Globe, Plus, Check, RotateCcw } from 'lucide-react';
+import {
+  CategoryShelf,
+  MediaItem,
+  OttCategoryHub,
+  SavedWebsiteSource,
+  SourceShelfGroup,
+} from '../types/index.ts';
 import { getSafeMediaUrl, getSafePreviewVideoUrl } from '../utils/safeUrl.ts';
 import { buildImageProxyUrl, canUseImageProxy } from '../utils/apiClient.ts';
 import { VideoPreviewSurface } from './VideoPreviewSurface.tsx';
 import { SeriesOrganizerSection } from './SeriesOrganizerSection.tsx';
 import { groupSeriesAndEpisodes } from '../utils/episodeOrganizer.ts';
+import { groupShelvesBySource } from '../utils/sourceManager.ts';
+import { extractCategoryFacets, filterCategoryShelves } from '../utils/categoryTaxonomy.ts';
 
 interface CategoriesViewProps {
   savedSources?: SavedWebsiteSource[];
@@ -81,11 +89,31 @@ const CategoryTileCard: React.FC<{
       )}
       <div className="absolute inset-0 bg-gradient-to-t from-[#070b14]/95 via-[#070b14]/55 to-[#070b14]/25" />
       <div className="relative z-10 h-full p-4 flex flex-col justify-end">
+        {shelf.shelfKind === 'channel' && (
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#7ec2ff] mb-0.5">
+            Channel Hub
+          </span>
+        )}
         <h3 className="font-display text-base sm:text-lg font-bold text-white leading-tight line-clamp-2">
           {shelf.name}
         </h3>
-        <p className="text-xs text-slate-300 mt-1 tabular-nums">
-          {shelf.items.length} video{shelf.items.length === 1 ? '' : 's'}
+        <p className="text-xs text-slate-300 mt-1 tabular-nums truncate">
+          {shelf.language ? (
+            <>
+              <span>{shelf.language}</span>
+              {shelf.hubLabel && shelf.shelfKind !== 'hub' && (
+                <span className="hidden sm:inline">{` · ${shelf.hubLabel}`}</span>
+              )}
+              <span>{` · ${shelf.items.length} video${shelf.items.length === 1 ? '' : 's'}`}</span>
+            </>
+          ) : (
+            [
+              shelf.hubLabel && shelf.shelfKind !== 'hub' ? shelf.hubLabel : '',
+              `${shelf.items.length} video${shelf.items.length === 1 ? '' : 's'}`,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          )}
         </p>
       </div>
     </button>
@@ -221,6 +249,50 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   activePreviewId,
   onActivatePreview,
 }) => {
+  const [selectedHub, setSelectedHub] = useState<'all' | OttCategoryHub>('all');
+  const [selectedLanguage, setSelectedLanguage] = useState<string>('all');
+  const [selectedGenre, setSelectedGenre] = useState<string>('all');
+
+  const facets = useMemo(() => extractCategoryFacets(shelves), [shelves]);
+
+  useEffect(() => {
+    if (selectedHub !== 'all' && !facets.hubs.some((h) => h.id === selectedHub)) {
+      setSelectedHub('all');
+    }
+    if (selectedLanguage !== 'all' && !facets.languages.some((l) => l.name === selectedLanguage)) {
+      setSelectedLanguage('all');
+    }
+    if (selectedGenre !== 'all' && !facets.genres.some((g) => g.name === selectedGenre)) {
+      setSelectedGenre('all');
+    }
+  }, [facets, selectedHub, selectedLanguage, selectedGenre]);
+
+  const hasActiveFacetFilter =
+    selectedHub !== 'all' || selectedLanguage !== 'all' || selectedGenre !== 'all';
+
+  const filteredShelves = useMemo(
+    () =>
+      hasActiveFacetFilter
+        ? filterCategoryShelves(shelves, {
+            hub: selectedHub,
+            language: selectedLanguage,
+            genre: selectedGenre,
+          })
+        : shelves,
+    [shelves, hasActiveFacetFilter, selectedHub, selectedLanguage, selectedGenre]
+  );
+
+  const visibleSourceGroups = useMemo(
+    () => (hasActiveFacetFilter ? groupShelvesBySource(savedSources, filteredShelves) : sourceGroups),
+    [hasActiveFacetFilter, savedSources, filteredShelves, sourceGroups]
+  );
+
+  const resetFacetFilters = () => {
+    setSelectedHub('all');
+    setSelectedLanguage('all');
+    setSelectedGenre('all');
+  };
+
   const activeShelf = selectedKey ? shelves.find((s) => s.key === selectedKey) || null : null;
 
   if (sourceGroups.length === 0 && savedSources.length === 0) {
@@ -278,9 +350,16 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
               {activeShelf.name}
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 tabular-nums">
-              {activeShelf.items.length} video{activeShelf.items.length === 1 ? '' : 's'}
-              {seriesGroups.length > 0 ? ` · ${seriesGroups.length} series` : ''}
-              {activeShelf.sourceName ? ` · ${activeShelf.sourceName}` : ''}
+              {[
+                activeShelf.hubLabel || '',
+                activeShelf.language || '',
+                activeShelf.genres && activeShelf.genres.length > 0 ? activeShelf.genres.join(', ') : '',
+                `${activeShelf.items.length} video${activeShelf.items.length === 1 ? '' : 's'}`,
+                seriesGroups.length > 0 ? `${seriesGroups.length} series` : '',
+                activeShelf.sourceName || '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </p>
           </div>
 
@@ -369,7 +448,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             Browse Categories
           </h1>
           <p className="text-sm text-slate-400 tabular-nums">
-            {shelves.length} categor{shelves.length === 1 ? 'y' : 'ies'} kept separate across {sourceGroups.length} website{sourceGroups.length === 1 ? '' : 's'}
+            {filteredShelves.length} categor{filteredShelves.length === 1 ? 'y' : 'ies'} organized by hub, channel &amp; language across {visibleSourceGroups.length} website{visibleSourceGroups.length === 1 ? '' : 's'}
           </p>
         </div>
 
@@ -413,17 +492,136 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             ))}
           </div>
         )}
+
+        {/* Hotstar-style Content Hub Tabs */}
+        {facets.hubs.length > 1 && (
+          <div
+            className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1"
+            role="tablist"
+            aria-label="Filter by content hub"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedHub === 'all'}
+              onClick={() => {
+                onActivatePreview(null);
+                setSelectedHub('all');
+              }}
+              className={`h-9 px-3.5 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                selectedHub === 'all'
+                  ? 'bg-[#1d7bf5] text-white'
+                  : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+              }`}
+            >
+              All Hubs
+              <span className="ml-1.5 opacity-75 tabular-nums">{shelves.length}</span>
+            </button>
+            {facets.hubs.map((hub) => {
+              const active = selectedHub === hub.id;
+              return (
+                <button
+                  key={hub.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    onActivatePreview(null);
+                    setSelectedHub(hub.id);
+                  }}
+                  className={`h-9 px-3.5 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#1d7bf5] text-white'
+                      : 'bg-[#11192a] text-slate-300 hover:bg-[#19243b] hover:text-white'
+                  }`}
+                >
+                  {hub.label}
+                  <span className="ml-1.5 opacity-75 tabular-nums">{hub.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Language & Genre Filters (shown only when detected from loaded websites) */}
+        {(facets.languages.length > 0 || facets.genres.length > 0) && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {facets.languages.length > 0 && (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-400">
+                <span className="shrink-0">Language</span>
+                <select
+                  aria-label="Filter categories by language"
+                  value={selectedLanguage}
+                  onChange={(e) => {
+                    onActivatePreview(null);
+                    setSelectedLanguage(e.target.value);
+                  }}
+                  className="h-9 px-3 rounded-lg bg-[#11192a] border border-white/10 focus:border-[#1d7bf5] text-xs sm:text-sm text-white focus:outline-none cursor-pointer"
+                >
+                  <option value="all">All Languages</option>
+                  {facets.languages.map((lang) => (
+                    <option key={lang.name} value={lang.name}>
+                      {lang.name} ({lang.count})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {facets.genres.length > 0 && (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-400">
+                <span className="shrink-0">Genre</span>
+                <select
+                  aria-label="Filter categories by genre"
+                  value={selectedGenre}
+                  onChange={(e) => {
+                    onActivatePreview(null);
+                    setSelectedGenre(e.target.value);
+                  }}
+                  className="h-9 px-3 rounded-lg bg-[#11192a] border border-white/10 focus:border-[#1d7bf5] text-xs sm:text-sm text-white focus:outline-none cursor-pointer"
+                >
+                  <option value="all">All Genres</option>
+                  {facets.genres.map((genre) => (
+                    <option key={genre.name} value={genre.name}>
+                      {genre.name} ({genre.count})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {hasActiveFacetFilter && (
+              <button
+                type="button"
+                onClick={resetFacetFilters}
+                className="h-9 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Filters
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      {sourceGroups.length === 0 ? (
+      {visibleSourceGroups.length === 0 ? (
         <div className="py-12 text-center space-y-3">
           <p className="text-sm text-slate-400">
-            No matching categories or playlists found.
+            No matching categories or playlists found for the selected filters.
           </p>
+          {hasActiveFacetFilter && (
+            <button
+              type="button"
+              onClick={resetFacetFilters}
+              className="h-9 px-4 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-xs font-semibold text-white transition-colors cursor-pointer"
+            >
+              Show All Categories
+            </button>
+          )}
         </div>
       ) : (
         /* Strictly Separated Website Sections */
-        sourceGroups.map((group, groupIdx) => (
+        visibleSourceGroups.map((group, groupIdx) => (
           <section key={group.sourceId} className={`space-y-4 ${groupIdx > 0 ? 'pt-6 border-t border-white/[0.08]' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-3 min-w-0">

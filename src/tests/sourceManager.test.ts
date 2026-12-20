@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   MAX_SAVED_SOURCES,
   normalizeSourceUrl,
+  isGitHubStreamingUrl,
   deriveSourceLabel,
   canAddSource,
   createSavedSource,
@@ -15,6 +16,13 @@ import {
   planCategoryUrlsToAutoLoad,
   buildCategoryShelves,
   groupShelvesBySource,
+  AUTO_UPDATE_STORAGE_KEY,
+  DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  loadStoredAutoUpdateEnabled,
+  saveStoredAutoUpdateEnabled,
+  findSourcesDueForAutoUpdate,
+  shouldRunBackgroundAutoUpdate,
+  formatRelativeSyncTime,
 } from '../utils/sourceManager.ts';
 import { MediaItem, SiteCategory } from '../types/index.ts';
 
@@ -393,7 +401,167 @@ test('mergeStage3PlayLink attaches play links to distinct catalog detail pages e
   assert.equal(step2.updated[1].thumbnail, 'https://cdn.site.org/beta.jpg');
 });
 
+test('planCatalogItemsToResolve with includeRetryable includes html-page traps and non-walled embeds after catalog items', () => {
+  const items: MediaItem[] = [
+    makeVideo({
+      id: 'cat-pending',
+      sourceId: 's1',
+      sourceKind: 'catalog',
+      streamUrl: 'https://site.org/watch/1',
+      detailPageUrl: 'https://site.org/watch/1',
+    }),
+    makeVideo({
+      id: 'html-trap',
+      sourceId: 's1',
+      sourceKind: 'download',
+      verificationStatus: 'html-page',
+      streamUrl: 'https://site.org/dl/2',
+      detailPageUrl: 'https://site.org/watch/2',
+    }),
+    makeVideo({
+      id: 'yt-walled',
+      sourceId: 's1',
+      sourceKind: 'online-player',
+      playMode: 'external',
+      streamUrl: 'https://www.youtube.com/embed/abc',
+      detailPageUrl: 'https://site.org/watch/3',
+    }),
+    makeVideo({
+      id: 'verified-mp4',
+      sourceId: 's1',
+      sourceKind: 'download',
+      verificationStatus: 'verified',
+      streamUrl: 'https://cdn.site.org/ok.mp4',
+      detailPageUrl: 'https://site.org/watch/4',
+    }),
+  ];
 
+  const firstPass = planCatalogItemsToResolve(items, 's1', 10, false);
+  assert.deepEqual(firstPass.map((i) => i.id), ['cat-pending']);
 
+  const retryPass = planCatalogItemsToResolve(items, 's1', 10, true);
+  assert.deepEqual(retryPass.map((i) => i.id), ['cat-pending', 'html-trap']);
 
+  // Merging a verified MP4 over an existing html-page trap upgrades streamUrl & verificationStatus in-place
+  const trapCard = items[1];
+  const verifiedDirect = makeVideo({
+    id: 'resolved-mp4',
+    sourceKind: 'download',
+    playMode: 'direct',
+    verificationStatus: 'verified',
+    downloadAvailable: true,
+    streamUrl: 'https://cdn.site.org/past-redirects/video_1080p.mp4',
+  });
+  const upgraded = mergeStage3PlayLink(items, trapCard, verifiedDirect, [verifiedDirect]);
+  assert.equal(upgraded.attached, true);
+  const replaced = upgraded.updated.find((i) => i.id === 'html-trap');
+  assert.equal(replaced?.streamUrl, 'https://cdn.site.org/past-redirects/video_1080p.mp4');
+  assert.equal(replaced?.verificationStatus, 'verified');
+});
+
+test('findSourcesDueForAutoUpdate prioritizes unsynced and stalest sources while respecting cooldowns', () => {
+  const now = Date.parse('2026-12-19T14:00:00.000Z');
+  const fresh = {
+    ...createSavedSource('https://fresh.org/', 'fresh.org'),
+    id: 'fresh',
+    status: 'ready' as const,
+    lastSyncedAt: new Date(now - 2 * 60_000).toISOString(),
+  };
+  const staleOlder = {
+    ...createSavedSource('https://old.org/', 'old.org'),
+    id: 'old',
+    status: 'ready' as const,
+    lastSyncedAt: new Date(now - 45 * 60_000).toISOString(),
+  };
+  const neverSynced = {
+    ...createSavedSource('https://new.org/', 'new.org'),
+    id: 'never',
+    status: 'idle' as const,
+  };
+  const syncingNow = {
+    ...createSavedSource('https://busy.org/', 'busy.org'),
+    id: 'busy',
+    status: 'syncing' as const,
+  };
+  const erroredCoolingDown = {
+    ...createSavedSource('https://err.org/', 'err.org'),
+    id: 'err',
+    status: 'error' as const,
+  };
+
+  const due = findSourcesDueForAutoUpdate(
+    [fresh, staleOlder, neverSynced, syncingNow, erroredCoolingDown],
+    now,
+    DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+    { err: now - 60_000 }
+  );
+
+  assert.deepEqual(
+    due.map((s) => s.id),
+    ['never', 'old']
+  );
+});
+
+test('shouldRunBackgroundAutoUpdate pauses during playback, lock screen, hidden tab, or active sync', () => {
+  const base = {
+    autoUpdateEnabled: true,
+    isUnlocked: true,
+    isSyncing: false,
+    isPlayingVideo: false,
+    documentHidden: false,
+    sourceCount: 2,
+  };
+  assert.equal(shouldRunBackgroundAutoUpdate(base), true);
+  assert.equal(shouldRunBackgroundAutoUpdate({ ...base, autoUpdateEnabled: false }), false);
+  assert.equal(shouldRunBackgroundAutoUpdate({ ...base, isUnlocked: false }), false);
+  assert.equal(shouldRunBackgroundAutoUpdate({ ...base, isSyncing: true }), false);
+  assert.equal(shouldRunBackgroundAutoUpdate({ ...base, isPlayingVideo: true }), false);
+  assert.equal(shouldRunBackgroundAutoUpdate({ ...base, documentHidden: true }), false);
+  assert.equal(shouldRunBackgroundAutoUpdate({ ...base, sourceCount: 0 }), false);
+});
+
+test('auto-update storage preference and relative sync formatting behave predictably', () => {
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    },
+  });
+
+  try {
+    assert.equal(loadStoredAutoUpdateEnabled(), true);
+    saveStoredAutoUpdateEnabled(false);
+    assert.equal(store.get(AUTO_UPDATE_STORAGE_KEY), 'false');
+    assert.equal(loadStoredAutoUpdateEnabled(), false);
+    saveStoredAutoUpdateEnabled(true);
+    assert.equal(loadStoredAutoUpdateEnabled(), true);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
+
+  const now = Date.parse('2026-12-19T14:00:00.000Z');
+  assert.equal(formatRelativeSyncTime(undefined, now), 'Not synced yet');
+  assert.equal(formatRelativeSyncTime(new Date(now - 20_000).toISOString(), now), 'Just now');
+  assert.equal(formatRelativeSyncTime(new Date(now - 7 * 60_000).toISOString(), now), '7m ago');
+  assert.equal(formatRelativeSyncTime(new Date(now - 3 * 3600_000).toISOString(), now), '3h ago');
+});
+
+test('isGitHubStreamingUrl detects GitHub repos, raw files, and GitHub Pages playlists accurately', () => {
+  assert.equal(isGitHubStreamingUrl('https://github.com/iptv-org/iptv'), true);
+  assert.equal(isGitHubStreamingUrl('https://github.com/Free-TV/IPTV/tree/master/playlists'), true);
+  assert.equal(isGitHubStreamingUrl('https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_india.m3u8'), true);
+  assert.equal(isGitHubStreamingUrl('https://iptv-org.github.io/iptv/languages/tam.m3u'), true);
+  assert.equal(isGitHubStreamingUrl('https://example.org/videos'), false);
+  assert.equal(isGitHubStreamingUrl('https://iptv-org.github.io/iptv/index.html'), false);
+  assert.equal(isGitHubStreamingUrl('https://evil.github.io.attacker.com/a.m3u'), false);
+  assert.equal(isGitHubStreamingUrl('https://github.com/only-owner'), false);
+});
 

@@ -1,6 +1,7 @@
 import { CategoryShelf, MediaItem, SavedWebsiteSource, SiteCategory, SourceShelfGroup } from '../types/index.ts';
-import { getSafeMediaUrl, getSafePreviewVideoUrl } from './safeUrl.ts';
+import { getSafeMediaUrl, getSafePreviewVideoUrl, stripTrackingQueryParams } from './safeUrl.ts';
 import { ensureItemEpisodeMetadata, sortEpisodesNaturally } from './episodeOrganizer.ts';
+import { classifyCategoryShelf, compareCategoryShelves } from './categoryTaxonomy.ts';
 
 export const MAX_SAVED_SOURCES = 3;
 
@@ -29,6 +30,11 @@ const CANONICAL_CATEGORY_SYNONYMS: Record<string, string> = {
   short: 'shorts',
   clip: 'shorts',
   clips: 'shorts',
+  free5: 'free',
+  'zee5-originals': 'originals',
+  'web-originals': 'originals',
+  livetv: 'live-tv',
+  'live-news': 'news',
 };
 
 export function toCanonicalCategoryKey(name: string): string {
@@ -69,10 +75,40 @@ export function normalizeSourceUrl(rawInput: string): { valid: true; url: string
       return { valid: false, error: 'Private or local network addresses are blocked.' };
     }
     parsed.hash = '';
+    stripTrackingQueryParams(parsed);
     const cleanHost = host.replace(/^www\./, '');
     return { valid: true, url: parsed.toString(), hostname: cleanHost };
   } catch {
     return { valid: false, error: 'Invalid website URL format.' };
+  }
+}
+
+const GH_PAGES_STREAM_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.github\.io$/;
+
+/**
+ * Detects whether a normalized URL points to a supported GitHub repository,
+ * raw file, or GitHub Pages streaming playlist/catalog so website inputs can
+ * automatically route it through the GitHub streaming repo loader.
+ */
+export function isGitHubStreamingUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (host === 'github.com' || host === 'www.github.com') {
+      return parts.length >= 2;
+    }
+    if (host === 'raw.githubusercontent.com') {
+      return parts.length >= 4;
+    }
+    if (GH_PAGES_STREAM_HOST_RE.test(host)) {
+      return /\.(?:m3u8|m3u|json)$/i.test(parsed.pathname);
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -238,8 +274,23 @@ export function dedupeVideoItems(existing: MediaItem[], incoming: MediaItem[]): 
           ? (item.siteCategoryUrl || prev.siteCategoryUrl)
           : (prev.siteCategoryUrl || item.siteCategoryUrl);
 
-      // Keep richer metadata (thumbnail / previewVideoUrl / siteCategory / resolved direct mp4 over catalog card)
-      const incomingUpgradesSource = prev.sourceKind === 'catalog' && item.sourceKind !== 'catalog';
+      // Keep richer metadata and upgrade catalog / html-page trap / embed items when a resolved stream arrives
+      const isRetryablePrevStatus =
+        prev.verificationStatus === 'html-page' ||
+        prev.verificationStatus === 'blocked' ||
+        prev.verificationStatus === 'unreachable';
+      const incomingUpgradesSource =
+        (prev.sourceKind === 'catalog' && item.sourceKind !== 'catalog') ||
+        (isRetryablePrevStatus &&
+          item.sourceKind !== 'catalog' &&
+          item.verificationStatus !== 'html-page' &&
+          item.verificationStatus !== 'blocked' &&
+          item.verificationStatus !== 'unreachable') ||
+        (prev.sourceKind === 'online-player' &&
+          item.playMode !== 'external' &&
+          item.sourceKind !== 'catalog' &&
+          item.verificationStatus !== 'html-page' &&
+          item.verificationStatus !== 'blocked');
       if (incomingUpgradesSource) {
         const upgradedDetailUrl = prev.detailPageUrl || item.detailPageUrl || (prev.sourceKind === 'catalog' ? prev.streamUrl : undefined);
         const upgradedItem: MediaItem = {
@@ -412,25 +463,43 @@ export function mergeStage3PageMetadata(
   };
 }
 
-/**
- * Selects unresolved catalog items for a website distributed round-robin across all categories
- * so Stage 3 attaches playable video links evenly across the whole library.
- */
-export function planCatalogItemsToResolve(
-  items: MediaItem[],
-  sourceId: string,
-  maxToResolve = 30
-): MediaItem[] {
-  const candidates = filterVideoOnlyItems(items).filter(
-    (item) =>
-      item.sourceId === sourceId &&
-      item.sourceKind === 'catalog' &&
-      Boolean(getSafeMediaUrl(item.detailPageUrl || item.streamUrl))
-  );
-  if (candidates.length === 0 || maxToResolve <= 0) return [];
+const WALLED_EMBED_HOST_RE =
+  /(?:^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be|vimeo\.com|dailymotion\.com|twitch\.tv)$/i;
 
+/**
+ * Returns true if a library item still points to a redirect/HTML interstitial/blocked link
+ * or non-walled embed iframe that can be retried with the multi-hop link picker.
+ */
+export function isRetryableMediaLink(item: MediaItem): boolean {
+  if (!getSafeMediaUrl(item.detailPageUrl)) return false;
+  if (item.sourceKind === 'catalog' || item.format === 'page') return true;
+  if (
+    item.verificationStatus === 'html-page' ||
+    item.verificationStatus === 'blocked' ||
+    item.verificationStatus === 'unreachable'
+  ) {
+    return true;
+  }
+  if (item.sourceKind === 'online-player') {
+    try {
+      const host = new URL(item.streamUrl).hostname.toLowerCase();
+      return !WALLED_EMBED_HOST_RE.test(host);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function appendRoundRobinByCategory(
+  pool: MediaItem[],
+  planned: MediaItem[],
+  seenIds: Set<string>,
+  maxToResolve: number
+): void {
+  if (pool.length === 0 || planned.length >= maxToResolve) return;
   const buckets = new Map<string, MediaItem[]>();
-  for (const item of candidates) {
+  for (const item of pool) {
     const catKey = (item.siteCategories?.[0] || item.siteCategory || 'General').toLowerCase();
     const list = buckets.get(catKey);
     if (list) list.push(item);
@@ -438,8 +507,6 @@ export function planCatalogItemsToResolve(
   }
 
   const queues = Array.from(buckets.values());
-  const planned: MediaItem[] = [];
-  const seenIds = new Set<string>();
   let round = 0;
 
   while (planned.length < maxToResolve) {
@@ -457,6 +524,38 @@ export function planCatalogItemsToResolve(
     }
     if (!addedInRound) break;
     round++;
+  }
+}
+
+/**
+ * Selects unresolved catalog items for a website distributed round-robin across all categories
+ * so Stage 3 attaches playable video links evenly across the whole library.
+ * When includeRetryable is true, remaining capacity is filled with stubborn redirect/interstitial items.
+ */
+export function planCatalogItemsToResolve(
+  items: MediaItem[],
+  sourceId: string,
+  maxToResolve = 30,
+  includeRetryable = false
+): MediaItem[] {
+  if (maxToResolve <= 0) return [];
+  const sourceVideos = filterVideoOnlyItems(items).filter((item) => item.sourceId === sourceId);
+
+  const candidates = sourceVideos.filter(
+    (item) =>
+      item.sourceKind === 'catalog' &&
+      Boolean(getSafeMediaUrl(item.detailPageUrl || item.streamUrl))
+  );
+
+  const planned: MediaItem[] = [];
+  const seenIds = new Set<string>();
+  appendRoundRobinByCategory(candidates, planned, seenIds, maxToResolve);
+
+  if (includeRetryable && planned.length < maxToResolve) {
+    const retryPool = sourceVideos.filter(
+      (item) => !seenIds.has(item.id) && item.sourceKind !== 'catalog' && isRetryableMediaLink(item)
+    );
+    appendRoundRobinByCategory(retryPool, planned, seenIds, maxToResolve);
   }
 
   return planned;
@@ -659,16 +758,15 @@ export function buildCategoryShelves(
 
   return Array.from(shelves.values())
     .filter((shelf) => shelf.items.length > 0)
-    .map((shelf) => ({
-      ...shelf,
-      items: shelf.items.some((i) => i.episodeNumber !== undefined)
-        ? sortEpisodesNaturally(shelf.items)
-        : shelf.items,
-    }))
-    .sort((a, b) => {
-      if (b.items.length !== a.items.length) return b.items.length - a.items.length;
-      return a.name.localeCompare(b.name);
-    });
+    .map((shelf) =>
+      classifyCategoryShelf({
+        ...shelf,
+        items: shelf.items.some((i) => i.episodeNumber !== undefined)
+          ? sortEpisodesNaturally(shelf.items)
+          : shelf.items,
+      })
+    )
+    .sort(compareCategoryShelves);
 }
 
 /**
@@ -727,3 +825,88 @@ export function groupShelvesBySource(
   return groups;
 }
 
+export const AUTO_UPDATE_STORAGE_KEY = 'securestream_auto_update_enabled_v1';
+export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = 15 * 60 * 1000;
+export const AUTO_UPDATE_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function loadStoredAutoUpdateEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTO_UPDATE_STORAGE_KEY);
+    if (raw === 'false' || raw === '0') return false;
+    if (raw === 'true' || raw === '1') return true;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
+}
+
+export function saveStoredAutoUpdateEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function findSourcesDueForAutoUpdate(
+  sources: SavedWebsiteSource[],
+  nowMs = Date.now(),
+  intervalMs = DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  recentChecksMs: Record<string, number> = {}
+): SavedWebsiteSource[] {
+  const safeInterval = Math.max(30_000, intervalMs);
+
+  return sources
+    .filter((source) => {
+      if (!source || source.status === 'syncing') return false;
+      const lastAttempt = recentChecksMs[source.id] ?? 0;
+      if (source.status === 'error' && lastAttempt > 0 && nowMs - lastAttempt < AUTO_UPDATE_ERROR_COOLDOWN_MS) {
+        return false;
+      }
+      if (lastAttempt > 0 && nowMs - lastAttempt < Math.min(safeInterval, AUTO_UPDATE_ERROR_COOLDOWN_MS)) {
+        return false;
+      }
+      if (!source.lastSyncedAt) return true;
+      const parsed = Date.parse(source.lastSyncedAt);
+      if (!Number.isFinite(parsed)) return true;
+      return nowMs - parsed >= safeInterval;
+    })
+    .sort((a, b) => {
+      const timeA = a.lastSyncedAt ? Date.parse(a.lastSyncedAt) : 0;
+      const timeB = b.lastSyncedAt ? Date.parse(b.lastSyncedAt) : 0;
+      const normA = Number.isFinite(timeA) ? timeA : 0;
+      const normB = Number.isFinite(timeB) ? timeB : 0;
+      return normA - normB;
+    });
+}
+
+export function shouldRunBackgroundAutoUpdate(params: {
+  autoUpdateEnabled: boolean;
+  isUnlocked: boolean;
+  isSyncing: boolean;
+  isPlayingVideo: boolean;
+  documentHidden: boolean;
+  sourceCount: number;
+}): boolean {
+  if (!params.autoUpdateEnabled) return false;
+  if (!params.isUnlocked) return false;
+  if (params.isSyncing) return false;
+  if (params.isPlayingVideo) return false;
+  if (params.documentHidden) return false;
+  if (params.sourceCount <= 0) return false;
+  return true;
+}
+
+export function formatRelativeSyncTime(isoDate?: string, nowMs = Date.now()): string {
+  if (!isoDate) return 'Not synced yet';
+  const parsed = Date.parse(isoDate);
+  if (!Number.isFinite(parsed)) return 'Not synced yet';
+  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSec < 45) return 'Just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}

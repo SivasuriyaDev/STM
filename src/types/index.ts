@@ -119,6 +119,21 @@ export interface SyncProgressState {
   linksTotal: number;
 }
 
+export type OttCategoryHub =
+  | 'shows'
+  | 'movies'
+  | 'free'
+  | 'sports'
+  | 'anime'
+  | 'specials'
+  | 'news'
+  | 'shorts'
+  | 'music'
+  | 'documentaries'
+  | 'channels';
+
+export type ShelfKind = 'hub' | 'channel' | 'curated' | 'collection';
+
 export interface CategoryShelf {
   key: string;
   slug: string;
@@ -127,6 +142,11 @@ export interface CategoryShelf {
   source: SiteCategory['source'];
   sourceId?: string;
   sourceName?: string;
+  hub?: OttCategoryHub;
+  hubLabel?: string;
+  language?: string;
+  genres?: string[];
+  shelfKind?: ShelfKind;
   items: MediaItem[];
 }
 
@@ -175,6 +195,70 @@ export interface ScraperConfig {
   timeoutMs?: number; // in milliseconds
   checksum?: string;
 }
+
+export type GitHubDetectedType =
+  | 'scraper-config'
+  | 'm3u-playlist'
+  | 'media-catalog'
+  | 'site-list'
+  | 'repo-auto-config'
+  | 'app-source-repo'
+  | 'readme-only';
+
+export interface GitHubIntegrationStep {
+  label: string;
+  detail: string;
+  status: 'done' | 'skipped' | 'warning';
+}
+
+export interface GitHubDiscoveredSite {
+  url: string;
+  hostname: string;
+  name: string;
+}
+
+export interface GitHubPlaylistOption {
+  path: string;
+  label: string;
+  folder: string;
+  format: 'm3u' | 'm3u8' | 'json';
+}
+
+export interface GitHubRepoAnalysisResult {
+  success: boolean;
+  error?: string;
+  target: {
+    kind: 'repo' | 'tree' | 'file' | 'github-pages';
+    owner: string;
+    repo: string;
+    branch?: string;
+    path?: string;
+    canonicalUrl: string;
+  };
+  repo?: {
+    fullName: string;
+    description: string;
+    defaultBranch: string;
+    stars: number;
+    language: string;
+    topics: string[];
+    homepage?: string;
+  };
+  detectedType: GitHubDetectedType;
+  summary: string;
+  steps: GitHubIntegrationStep[];
+  capabilitiesDetected: string[];
+  appliedConfig?: ScraperConfig;
+  mediaItems: MediaItem[];
+  discoveredSites: GitHubDiscoveredSite[];
+  availablePlaylists?: GitHubPlaylistOption[];
+  selectedPlaylistPath?: string;
+  filesScanned: string[];
+  warnings: string[];
+  checksum?: string;
+  readmeExcerpt?: string;
+}
+
 
 export interface SecurityEvent {
   id: string;

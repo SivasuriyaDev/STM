@@ -1,15 +1,14 @@
 import { CapacitorHttp, HttpOptions, HttpResponse } from '@capacitor/core';
 import {
   extractMediaFromHtml,
-  extractPageVisualMetadata,
   extractSiteCategories,
   discoverCrawlLinks,
   normalizeCrawlUrl,
   buildDirectMediaItem,
   isDirectMediaUrl,
   isMp4VideoUrlOrFile,
-  formatFileSize,
 } from '../security/htmlSanitizer.ts';
+import { resolvePlayableLinkWithHops, type LinkPickerPageResponse } from '../security/linkPicker.ts';
 import { resolveViaDoH, normalizeDohProvider, DohHttpGet } from '../security/dohResolver.ts';
 import type { MediaItem, SiteCategory, DohProvider } from '../types/index.ts';
 
@@ -27,6 +26,7 @@ export interface NativeScrapeParams {
   userAgent?: string;
   dohProvider?: DohProvider;
   proxyUrl?: string;
+  timeoutMs?: number;
 }
 
 export interface NativeScrapeResponse {
@@ -51,6 +51,7 @@ export interface NativeResolveResponse {
   pageThumbnail?: string;
   pagePreviewVideoUrl?: string;
   pageDescription?: string;
+  hopsCount?: number;
   mp4Only: boolean;
   error?: string;
 }
@@ -193,7 +194,8 @@ function isBinaryOrMediaType(contentType: string, detectedFilename: string): boo
     ct.startsWith('audio/') ||
     ct.includes('mpegurl') ||
     ct.includes('dash+xml') ||
-    ct.includes('application/octet-stream')
+    ct.includes('application/octet-stream') ||
+    ct.includes('force-download')
   ) {
     return true;
   }
@@ -775,156 +777,69 @@ export async function nativeResolveMediaItem(
   const headers: Record<string, string> = {};
   if (params.userAgent) headers['User-Agent'] = params.userAgent;
 
-  const pageRes = await nativeFetchPage(check.url, headers, httpClient, signal);
-  let items: MediaItem[] = [];
-  let pageMeta: { thumbnail?: string; previewVideoUrl?: string; description?: string; title?: string } = {};
+  const toLinkPickerPage = (p: NativeFetchedPage): LinkPickerPageResponse => ({
+    statusCode: p.statusCode,
+    headers: { 'content-type': p.contentType },
+    body: p.body,
+    finalUrl: p.finalUrl,
+    isBinaryMedia: p.isBinaryMedia,
+    detectedFilename: p.detectedFilename,
+    fileSizeBytes: p.fileSizeBytes,
+  });
 
-  if (pageRes.isBinaryMedia) {
-    const direct = buildDirectMediaItem(
-      pageRes.finalUrl,
-      pageRes.contentType,
-      pageRes.detectedFilename,
-      pageRes.fileSizeBytes
-    );
-    const allowDirect =
-      !mp4Only ||
-      direct?.format === 'hls' ||
-      direct?.format === 'dash' ||
-      isMp4VideoUrlOrFile(pageRes.finalUrl, pageRes.contentType, pageRes.detectedFilename);
-    if (direct && allowDirect) {
-      items = [direct];
-    }
-  } else if (pageRes.statusCode < 400) {
-    pageMeta = extractPageVisualMetadata(pageRes.body, pageRes.finalUrl);
-    items = extractMediaFromHtml(pageRes.body, pageRes.finalUrl, {
-      mp4Only,
-      includeCatalog: false,
-    });
-
-    if (!items.some((i) => i.playMode !== 'external') && mp4Only) {
-      const fallbackItems = extractMediaFromHtml(pageRes.body, pageRes.finalUrl, {
-        mp4Only: false,
-        includeCatalog: false,
-      }).filter(
-        (i) =>
-          i.mediaType === 'video' &&
-          ['mp4', 'hls', 'dash', 'webm', 'm4v', 'mov', 'ogv', 'mkv', 'avi', 'flv', 'ts'].includes(i.format.toLowerCase())
-      );
-      if (fallbackItems.length > 0) {
-        items = fallbackItems;
+  const withSafeReferer = (refererUrl?: string): Record<string, string> => {
+    if (!refererUrl) return headers;
+    try {
+      const parsed = new URL(refererUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return { ...headers, Referer: `${parsed.origin}/` };
       }
+    } catch {
+      // Ignore invalid referer URL
     }
-
-    if (items.length === 0) {
-      const discovered = discoverCrawlLinks(pageRes.body, pageRes.finalUrl, new Set([pageRes.finalUrl]), 8);
-      const hopCandidates = [
-        ...discovered.downloadLinks,
-        ...discovered.detailLinks.filter((u) => /\/(?:player|embed|play|watch|download|dl|stream|mirror|file)\b/i.test(u)),
-      ].slice(0, 2);
-
-      if (hopCandidates.length > 0) {
-        const hopHeaders = { ...headers };
-        try {
-          hopHeaders.Referer = `${new URL(pageRes.finalUrl).origin}/`;
-        } catch {}
-
-        for (const hopUrl of hopCandidates) {
-          try {
-            const hopRes = await nativeFetchPage(hopUrl, hopHeaders, httpClient, signal);
-            if (hopRes.isBinaryMedia) {
-              const hopDirect = buildDirectMediaItem(
-                hopRes.finalUrl,
-                hopRes.contentType,
-                hopRes.detectedFilename,
-                hopRes.fileSizeBytes
-              );
-              if (hopDirect && hopDirect.mediaType === 'video') {
-                items.push(hopDirect);
-                break;
-              }
-            } else if (hopRes.statusCode < 400) {
-              const hopExtracted = extractMediaFromHtml(hopRes.body, hopRes.finalUrl, {
-                mp4Only: false,
-                includeCatalog: false,
-              }).filter((i) => i.mediaType === 'video');
-              if (hopExtracted.length > 0) {
-                items.push(...hopExtracted);
-                break;
-              }
-            }
-          } catch (err) {
-            if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          }
-        }
-      }
-    }
-
-    const toProbe = items
-      .filter(
-        (i) =>
-          i.sourceKind === 'download' &&
-          i.playMode !== 'external' &&
-          i.verificationStatus === 'unchecked'
-      )
-      .slice(0, 3);
-
-    if (toProbe.length > 0) {
-      const probes = await Promise.all(
-        toProbe.map((item) => nativeProbeHead(item.streamUrl, headers, httpClient, signal))
-      );
-      probes.forEach((probe, idx) => {
-        const item = toProbe[idx];
-        const accepted = probe.isDownloadableFile;
-        item.downloadAvailable = accepted;
-        item.verificationStatus = probe.blocked
-          ? 'blocked'
-          : accepted
-          ? 'verified'
-          : probe.statusCode >= 200 && probe.statusCode < 400
-          ? 'html-page'
-          : 'unreachable';
-        if (accepted && probe.finalUrl) {
-          item.streamUrl = probe.finalUrl;
-          item.playMode = 'direct';
-        }
-        if (probe.fileSizeBytes) {
-          item.fileSizeBytes = probe.fileSizeBytes;
-          item.fileSizeFormatted = formatFileSize(probe.fileSizeBytes);
-        }
-      });
-    }
-  }
-
-  const rankItem = (i: MediaItem): number => {
-    if (i.verificationStatus === 'html-page' || i.verificationStatus === 'blocked') return -1;
-    if (i.playMode !== 'external' && i.verificationStatus === 'verified' && i.format === 'mp4') return 6;
-    if (i.playMode !== 'external' && i.format === 'mp4') return 5;
-    if (i.playMode !== 'external' && (i.format === 'hls' || i.format === 'dash')) return 4;
-    if (i.playMode !== 'external' && ['webm', 'm4v', 'mov', 'ogv'].includes(i.format)) return 3;
-    if (i.playMode !== 'external') return 2;
-    if (i.sourceKind === 'online-player') return 1;
-    return 0;
+    return headers;
   };
-  const bestItem = items.length > 0 ? [...items].sort((a, b) => rankItem(b) - rankItem(a))[0] : null;
-  const resolvedPageThumb = pageMeta.thumbnail || items.find((i) => i.thumbnail)?.thumbnail;
-  const resolvedPagePreview = pageMeta.previewVideoUrl || items.find((i) => i.previewVideoUrl)?.previewVideoUrl;
-  if (bestItem) {
-    const thumbMatch = items.find((i) => i.thumbnail)?.thumbnail || pageMeta.thumbnail;
-    const previewMatch = items.find((i) => i.previewVideoUrl)?.previewVideoUrl || pageMeta.previewVideoUrl;
-    if (!bestItem.thumbnail && thumbMatch) bestItem.thumbnail = thumbMatch;
-    if (!bestItem.previewVideoUrl && previewMatch) bestItem.previewVideoUrl = previewMatch;
-    if (!bestItem.description && pageMeta.description) bestItem.description = pageMeta.description;
-  }
+
+  const pageRes = await nativeFetchPage(check.url, headers, httpClient, signal);
+  const resolved = await resolvePlayableLinkWithHops({
+    initialPage: toLinkPickerPage(pageRes),
+    mp4Only,
+    maxHops: 4,
+    maxFetches: 7,
+    totalBudgetMs: 12000,
+    signal,
+    fetchPage: async (hopUrl, refererUrl) => {
+      const hopCheck = validatePublicHttpUrlForDevice(hopUrl);
+      if (!hopCheck.valid || !hopCheck.url) {
+        throw new Error(hopCheck.error || '[SECURITY HARDENING] Blocked hop URL.');
+      }
+      await verifyTargetWithDohIfEnabled(hopCheck.url, dohProvider, httpClient);
+      const nextPage = await nativeFetchPage(hopCheck.url, withSafeReferer(refererUrl), httpClient, signal);
+      return toLinkPickerPage(nextPage);
+    },
+    probeHead: async (probeUrl, refererUrl) => {
+      const probeRes = await nativeProbeHead(probeUrl, withSafeReferer(refererUrl), httpClient, signal);
+      return {
+        finalUrl: probeRes.finalUrl,
+        statusCode: probeRes.statusCode,
+        isDownloadableFile: probeRes.isDownloadableFile,
+        contentType: probeRes.contentType,
+        fileSizeBytes: probeRes.fileSizeBytes,
+        blocked: probeRes.blocked,
+      };
+    },
+  });
 
   return {
     success: true,
     resolvedUrl: pageRes.finalUrl,
     statusCode: pageRes.statusCode,
-    items,
-    bestItem,
-    pageThumbnail: resolvedPageThumb,
-    pagePreviewVideoUrl: resolvedPagePreview,
-    pageDescription: pageMeta.description,
+    items: resolved.items,
+    bestItem: resolved.bestItem,
+    pageThumbnail: resolved.pageThumbnail,
+    pagePreviewVideoUrl: resolved.pagePreviewVideoUrl,
+    pageDescription: resolved.pageDescription,
+    hopsCount: resolved.hopsVisited.length,
     mp4Only,
   };
 }

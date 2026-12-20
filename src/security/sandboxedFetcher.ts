@@ -7,7 +7,11 @@ import type { Request as ExpressRequest, Response as ExpressResponse } from 'exp
 import { validateUrlForScraping } from './ssrfValidator.ts';
 import { validateProxyUrlInput } from './dohResolver.ts';
 import { securityLogger } from './securityLogger.ts';
-import { isAllowedMediaProxyContentType, rewriteHlsManifestForProxy } from '../utils/playbackRecovery.ts';
+import {
+  isAllowedMediaProxyContentType,
+  rewriteHlsManifestForProxy,
+  sniffMediaStreamFormat,
+} from '../utils/playbackRecovery.ts';
 import type { DohProvider } from '../types/index.ts';
 
 export interface SandboxedFetchOptions {
@@ -37,7 +41,7 @@ export interface SandboxedFetchResponse {
 
 const DEFAULT_TIMEOUT_MS = 6000;
 const DEFAULT_MAX_SIZE = 5 * 1024 * 1024; // 5 MB
-const DEFAULT_MAX_REDIRECTS = 3;
+const DEFAULT_MAX_REDIRECTS = 6;
 const DEFAULT_USER_AGENT = 'SecureStream-OTT-Scraper/2.1 (Hardened Sandbox; +https://securestream.internal)';
 
 /**
@@ -95,7 +99,7 @@ export async function sandboxedFetch(
       : DEFAULT_MAX_SIZE;
   const maxRedirects =
     typeof options.maxRedirects === 'number' && Number.isFinite(options.maxRedirects)
-      ? Math.max(0, Math.min(options.maxRedirects, 5))
+      ? Math.max(0, Math.min(options.maxRedirects, 6))
       : DEFAULT_MAX_REDIRECTS;
   const allowedHosts = options.allowedHostnames?.map((h) => h.toLowerCase().replace(/\.+$/, ''));
 
@@ -319,7 +323,9 @@ export async function sandboxedFetch(
           contentType.startsWith('audio/') ||
           contentType.includes('mpegurl') ||
           contentType.includes('dash+xml') ||
-          (detectedFilename ? BINARY_MEDIA_EXT_RE.test(detectedFilename) : false);
+          (detectedFilename ? BINARY_MEDIA_EXT_RE.test(detectedFilename) : false) ||
+          ((contentType.includes('octet-stream') || contentType.includes('force-download')) &&
+            BINARY_MEDIA_EXT_RE.test(parsed.pathname));
         if (options.stopOnBinaryMedia && isBinaryMedia) {
           res.destroy();
           req.destroy();
@@ -510,16 +516,18 @@ export function isProbableDownloadResponse(
  */
 export async function probeDownloadLink(
   targetUrl: string,
-  options: { timeoutMs?: number; userAgent?: string; dohProvider?: DohProvider; proxyUrl?: string } = {}
+  options: { timeoutMs?: number; userAgent?: string; dohProvider?: DohProvider; proxyUrl?: string; refererUrl?: string } = {}
 ): Promise<DownloadProbeResult> {
+  const safeReferer = deriveSafeOriginHeader(options.refererUrl);
   try {
     const res = await sandboxedFetch(targetUrl, {
       timeoutMs: Math.max(1500, Math.min(options.timeoutMs ?? 3800, 6000)),
       maxSizeBytes: 128 * 1024,
-      maxRedirects: 4,
+      maxRedirects: 6,
       userAgent: options.userAgent,
       dohProvider: options.dohProvider,
       proxyUrl: options.proxyUrl,
+      customHeaders: safeReferer ? { Referer: safeReferer } : undefined,
       stopOnBinaryMedia: true,
     });
     const contentType = String(res.headers['content-type'] || '');
@@ -800,7 +808,7 @@ function sanitizeRangeHeader(rawRange: unknown): string | undefined {
   return undefined;
 }
 
-function deriveSafeOriginHeader(rawUrl?: string): string | undefined {
+export function deriveSafeOriginHeader(rawUrl?: string): string | undefined {
   if (!rawUrl || typeof rawUrl !== 'string') return undefined;
   try {
     const parsed = new URL(rawUrl.trim());
@@ -938,8 +946,119 @@ export async function sandboxedProxyMediaStream(
             }
 
             const rawCt = String(upstreamRes.headers['content-type'] || '');
+            const baseRawCt = rawCt.split(';')[0].trim().toLowerCase();
             const mimeCheck = isAllowedMediaProxyContentType(rawCt, validation.sanitizedUrl!);
-            if (!mimeCheck.allowed) {
+            const isAmbiguousCt =
+              !mimeCheck.allowed ||
+              !baseRawCt ||
+              baseRawCt === 'application/octet-stream' ||
+              baseRawCt === 'binary/octet-stream' ||
+              baseRawCt === 'text/plain';
+            const needsSniff =
+              isAmbiguousCt ||
+              (statusCode === 200 && !safeRange && mimeCheck.normalizedType === 'video/mp4');
+
+            const streamAsHlsPlaylist = (initialChunk?: Buffer) => {
+              const chunks: Buffer[] = initialChunk && initialChunk.length > 0 ? [initialChunk] : [];
+              let total = initialChunk ? initialChunk.length : 0;
+              const MAX_PLAYLIST_BYTES = 1024 * 1024;
+              const onData = (chunk: Buffer) => {
+                total += chunk.length;
+                if (total > MAX_PLAYLIST_BYTES) {
+                  upstreamRes.destroy();
+                  if (!clientRes.headersSent) clientRes.status(413).end();
+                  finish({ kind: 'done' });
+                  return;
+                }
+                chunks.push(chunk);
+              };
+              const onEnd = () => {
+                if (settled) return;
+                const playlistText = Buffer.concat(chunks).toString('utf-8');
+                const rewritten = rewriteHlsManifestForProxy(
+                  playlistText,
+                  validation.sanitizedUrl!,
+                  options.refererUrl || parsed.origin,
+                  options.buildProxyHref
+                );
+                if (!clientRes.headersSent) {
+                  clientRes.status(200);
+                  clientRes.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+                  clientRes.setHeader('X-Detected-Format', 'hls');
+                  clientRes.setHeader('Cache-Control', 'no-store');
+                  clientRes.setHeader('Access-Control-Allow-Origin', '*');
+                  clientRes.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, X-Detected-Format');
+                  clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
+                  clientRes.setHeader('X-Content-Type-Options', 'nosniff');
+                  clientRes.send(rewritten);
+                }
+                finish({ kind: 'done' });
+              };
+              upstreamRes.on('data', onData);
+              upstreamRes.on('end', onEnd);
+              upstreamRes.on('error', (err) => {
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+              });
+            };
+
+            const streamBinaryWithHeaders = (contentType: string, detectedFormat: string, firstChunk?: Buffer) => {
+              if (!clientRes.headersSent) {
+                clientRes.status(statusCode);
+                clientRes.setHeader('Content-Type', contentType);
+                if (detectedFormat && detectedFormat !== 'unknown') {
+                  clientRes.setHeader('X-Detected-Format', detectedFormat);
+                }
+                clientRes.setHeader('Accept-Ranges', String(upstreamRes.headers['accept-ranges'] || 'bytes'));
+                if (upstreamRes.headers['content-length']) {
+                  clientRes.setHeader('Content-Length', upstreamRes.headers['content-length']);
+                }
+                if (upstreamRes.headers['content-range']) {
+                  clientRes.setHeader('Content-Range', upstreamRes.headers['content-range']);
+                }
+                clientRes.setHeader('Cache-Control', 'private, max-age=600');
+                clientRes.setHeader('Access-Control-Allow-Origin', '*');
+                clientRes.setHeader(
+                  'Access-Control-Expose-Headers',
+                  'Content-Length, Content-Range, Accept-Ranges, X-Detected-Format'
+                );
+                clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
+                clientRes.setHeader('X-Content-Type-Options', 'nosniff');
+              }
+
+              const onClientClose = () => {
+                upstreamRes.destroy();
+                upstreamReq.destroy();
+                finish({ kind: 'done' });
+              };
+              clientReq.once('close', onClientClose);
+
+              upstreamRes.on('end', () => {
+                clientReq.off('close', onClientClose);
+                finish({ kind: 'done' });
+              });
+              upstreamRes.on('error', () => {
+                clientReq.off('close', onClientClose);
+                upstreamReq.destroy();
+                finish({ kind: 'done' });
+              });
+
+              if (firstChunk && firstChunk.length > 0) {
+                clientRes.write(firstChunk);
+              }
+              upstreamRes.pipe(clientRes);
+            };
+
+            // Explicit HLS playlist by header/URL
+            if (mimeCheck.allowed && mimeCheck.normalizedType === 'application/vnd.apple.mpegurl') {
+              streamAsHlsPlaylist();
+              return;
+            }
+
+            // Reject explicitly blocked non-media MIME types immediately unless URL might be a disguised playlist
+            if (!mimeCheck.allowed && baseRawCt && (baseRawCt.includes('html') || baseRawCt.includes('svg') || baseRawCt.includes('javascript') || baseRawCt.includes('css') || baseRawCt.includes('json') || baseRawCt.includes('pdf'))) {
               upstreamRes.destroy();
               upstreamReq.destroy();
               if (!clientRes.headersSent) {
@@ -952,86 +1071,67 @@ export async function sandboxedProxyMediaStream(
               return;
             }
 
-            // Rewrite M3U8 playlists so CORS-protected manifests and segments stream cleanly
-            if (mimeCheck.normalizedType === 'application/vnd.apple.mpegurl') {
-              const chunks: Buffer[] = [];
-              let total = 0;
-              const MAX_PLAYLIST_BYTES = 1024 * 1024;
-              upstreamRes.on('data', (chunk: Buffer) => {
-                total += chunk.length;
-                if (total > MAX_PLAYLIST_BYTES) {
-                  upstreamRes.destroy();
-                  if (!clientRes.headersSent) clientRes.status(413).end();
-                  finish({ kind: 'done' });
-                  return;
-                }
-                chunks.push(chunk);
-              });
-              upstreamRes.on('end', () => {
-                if (settled) return;
-                const playlistText = Buffer.concat(chunks).toString('utf-8');
-                const rewritten = rewriteHlsManifestForProxy(
-                  playlistText,
-                  validation.sanitizedUrl!,
-                  options.refererUrl || parsed.origin,
-                  options.buildProxyHref
-                );
-                if (!clientRes.headersSent) {
-                  clientRes.status(200);
-                  clientRes.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-                  clientRes.setHeader('Cache-Control', 'no-store');
-                  clientRes.setHeader('Access-Control-Allow-Origin', '*');
-                  clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
-                  clientRes.setHeader('X-Content-Type-Options', 'nosniff');
-                  clientRes.send(rewritten);
-                }
-                finish({ kind: 'done' });
-              });
-              upstreamRes.on('error', (err) => {
-                if (!settled) {
-                  settled = true;
-                  reject(err);
-                }
-              });
+            if (!needsSniff) {
+              streamBinaryWithHeaders(mimeCheck.normalizedType, '');
               return;
             }
 
-            // Direct binary streaming with full HTTP Range seeking support
-            if (!clientRes.headersSent) {
-              clientRes.status(statusCode);
-              clientRes.setHeader('Content-Type', mimeCheck.normalizedType);
-              clientRes.setHeader('Accept-Ranges', String(upstreamRes.headers['accept-ranges'] || 'bytes'));
-              if (upstreamRes.headers['content-length']) {
-                clientRes.setHeader('Content-Length', upstreamRes.headers['content-length']);
+            // Sniff the first chunk of ambiguous responses (detects extensionless HLS/DASH/FLV/TS/MKV & disguised HTML)
+            let sniffResolved = false;
+            const onFirstChunk = (chunk: Buffer) => {
+              if (sniffResolved) return;
+              sniffResolved = true;
+              upstreamRes.pause();
+              const sniffed = sniffMediaStreamFormat(chunk);
+              if (sniffed.kind === 'html') {
+                upstreamRes.destroy();
+                upstreamReq.destroy();
+                if (!clientRes.headersSent) {
+                  clientRes.status(415).json({
+                    success: false,
+                    error: '[SECURITY HARDENING] Upstream returned an HTML page instead of a media stream',
+                  });
+                }
+                finish({ kind: 'done' });
+                return;
               }
-              if (upstreamRes.headers['content-range']) {
-                clientRes.setHeader('Content-Range', upstreamRes.headers['content-range']);
+              if (sniffed.kind === 'hls') {
+                streamAsHlsPlaylist(chunk);
+                upstreamRes.resume();
+                return;
               }
-              clientRes.setHeader('Cache-Control', 'private, max-age=600');
-              clientRes.setHeader('Access-Control-Allow-Origin', '*');
-              clientRes.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
-              clientRes.setHeader('Content-Security-Policy', "default-src 'none'");
-              clientRes.setHeader('X-Content-Type-Options', 'nosniff');
-            }
-
-            const onClientClose = () => {
-              upstreamRes.destroy();
-              upstreamReq.destroy();
-              finish({ kind: 'done' });
+              if (!mimeCheck.allowed && sniffed.kind === 'unknown') {
+                upstreamRes.destroy();
+                upstreamReq.destroy();
+                if (!clientRes.headersSent) {
+                  clientRes.status(415).json({
+                    success: false,
+                    error: '[SECURITY HARDENING] Blocked non-media content type from proxy',
+                  });
+                }
+                finish({ kind: 'done' });
+                return;
+              }
+              const resolvedMime = sniffed.mimeType || mimeCheck.normalizedType || 'video/mp4';
+              streamBinaryWithHeaders(resolvedMime, sniffed.kind, chunk);
+              upstreamRes.resume();
             };
-            clientReq.once('close', onClientClose);
 
-            upstreamRes.on('end', () => {
-              clientReq.off('close', onClientClose);
+            upstreamRes.once('data', onFirstChunk);
+            upstreamRes.once('end', () => {
+              if (sniffResolved) return;
+              sniffResolved = true;
+              if (!clientRes.headersSent) {
+                clientRes.status(mimeCheck.allowed ? statusCode : 415).end();
+              }
               finish({ kind: 'done' });
             });
-            upstreamRes.on('error', () => {
-              clientReq.off('close', onClientClose);
+            upstreamRes.once('error', () => {
+              if (sniffResolved) return;
+              sniffResolved = true;
               upstreamReq.destroy();
               finish({ kind: 'done' });
             });
-
-            upstreamRes.pipe(clientRes);
           }
         );
 

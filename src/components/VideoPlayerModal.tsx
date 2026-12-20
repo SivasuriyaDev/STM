@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import Hls from 'hls.js';
 import shaka from 'shaka-player';
+import mpegts from 'mpegts.js';
 import {
   Play,
   Pause,
@@ -35,16 +36,22 @@ import { DrmConfig, DrmSystemType, MediaItem, PlayerEnginePreference, VpnConfig,
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
 import {
   buildDrmLicenseProxyUrl,
+  buildMediaProbeUrl,
   buildMediaProxyUrl,
+  buildMediaTranscodeUrl,
   canUseDrmLicenseProxy,
   canUseMediaProxy,
+  canUseMediaTranscode,
   isNativeAndroidApp,
 } from '../utils/apiClient.ts';
 import {
+  PlaybackEngineKind,
   collectPlayableFallbackCandidates,
   isExternalEmbedItem,
   isHlsStreamUrl,
+  isMpegTsOrFlvStreamUrl,
   isUnplayablePageItem,
+  selectFallbackRecoveryStep,
 } from '../utils/playbackRecovery.ts';
 import {
   DeviceDrmCapabilities,
@@ -64,14 +71,20 @@ import {
   ResolvedQualityOption,
   VideoFitMode,
   buildQualityOptions,
+  computeSeekTimeFromRatio,
+  computeSkipTargetTime,
   getRotatedLandscapeStageStyle,
   isLandscapeViewport,
   isValidQualityTier,
   loadStoredAutoRotate,
   loadStoredVideoFit,
+  resolveMuteToggleState,
+  resolveStageTapShowControls,
   saveStoredAutoRotate,
   saveStoredVideoFit,
   selectInitialQualityOption,
+  shouldHoldControlsOpen,
+  shouldKeepPlayerControlsVisible,
 } from '../utils/playerOptions.ts';
 import { getSeriesPlaybackContext } from '../utils/episodeOrganizer.ts';
 import {
@@ -134,6 +147,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const mpegtsRef = useRef<mpegts.Player | null>(null);
   const shakaRef = useRef<shaka.Player | null>(null);
   const shakaDestroyPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const nativeSessionRef = useRef<NativePlayerSession | null>(null);
@@ -142,11 +156,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const settingsMenuRef = useRef<HTMLDivElement>(null);
   const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rotateFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSeekRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
   const hlsMediaRecoveryCountRef = useRef(0);
+  const hlsNetworkRecoveryCountRef = useRef(0);
+  const hlsUseWorkerRef = useRef(true);
+  const triedEnginesRef = useRef<Set<PlaybackEngineKind>>(new Set());
+  const probedUrlRef = useRef<string | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
   const autoEnteredFsRef = useRef(false);
   const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' }>({ time: 0, side: 'center' });
   const isSeekingRef = useRef(false);
+  const isControlBarHoveredRef = useRef(false);
+  const revealedByPointerMoveAtRef = useRef(0);
+  const controlsVisibleBeforePointerDownRef = useRef(true);
+  const lastNonZeroVolumeRef = useRef(1);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
@@ -166,6 +191,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [isControlsLocked, setIsControlsLocked] = useState(false);
 
   const [showControls, setShowControls] = useState(true);
+  const [isSeeking, setIsSeeking] = useState(false);
+  const [isControlBarHovered, setIsControlBarHovered] = useState(false);
   const [showQueue, setShowQueue] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -181,6 +208,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   // Automatic playback recovery state
   const [candidateIdx, setCandidateIdx] = useState(0);
   const [useProxy, setUseProxy] = useState(false);
+  const [engineOverride, setEngineOverride] = useState<PlaybackEngineKind | null>(null);
+  const [transcodeStartOffset, setTranscodeStartOffset] = useState(0);
+  const [lastErrorCode, setLastErrorCode] = useState<number | undefined>(undefined);
+  const [errorIsRemoteOrExpired, setErrorIsRemoteOrExpired] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
   const [playbackErrorMsg, setPlaybackErrorMsg] = useState<string | null>(null);
@@ -235,20 +266,41 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const isFullscreen = isNativeFullscreen || isViewportFullscreen || isRotatedLandscape;
 
   const flashToast = useCallback((text: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastMsg(text);
-    setTimeout(() => setToastMsg((prev) => (prev === text ? null : prev)), 2200);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMsg((prev) => (prev === text ? null : prev));
+    }, 2200);
   }, []);
 
-  const scheduleHideControls = useCallback((playingNow: boolean) => {
-    if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
-    if (!playingNow) {
-      setShowControls(true);
-      return;
-    }
-    controlsTimeoutRef.current = setTimeout(() => {
-      setShowControls(false);
-    }, 3200);
-  }, []);
+  const scheduleHideControls = useCallback(
+    (playingNow: boolean) => {
+      if (controlsTimeoutRef.current) {
+        clearTimeout(controlsTimeoutRef.current);
+        controlsTimeoutRef.current = null;
+      }
+      const holdOpen = shouldHoldControlsOpen({
+        isPlaying: playingNow,
+        playbackStatus,
+        showSettingsMenu,
+        showQueue,
+        showDrmPanel,
+        isSeeking: isSeeking || isSeekingRef.current,
+        isControlBarHovered: isControlBarHovered || isControlBarHoveredRef.current,
+      });
+      if (holdOpen) {
+        setShowControls(true);
+        return;
+      }
+      controlsTimeoutRef.current = setTimeout(() => {
+        controlsTimeoutRef.current = null;
+        if (isSeekingRef.current || isControlBarHoveredRef.current) return;
+        setShowControls(false);
+      }, 3200);
+    },
+    [playbackStatus, showSettingsMenu, showQueue, showDrmPanel, isSeeking, isControlBarHovered]
+  );
 
   const revealControls = useCallback(() => {
     setShowControls(true);
@@ -257,7 +309,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   useEffect(() => {
     scheduleHideControls(isPlaying);
-  }, [isPlaying, scheduleHideControls]);
+  }, [isPlaying, showSettingsMenu, showQueue, showDrmPanel, isSeeking, isControlBarHovered, playbackStatus, scheduleHideControls]);
+
+  useEffect(() => {
+    return () => {
+      if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (seekHintTimerRef.current) clearTimeout(seekHintTimerRef.current);
+    };
+  }, []);
 
   // Reset state cleanly when media item changes
   useEffect(() => {
@@ -276,6 +336,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setToastMsg(null);
     setCandidateIdx(0);
     setUseProxy(false);
+    setEngineOverride(null);
+    setTranscodeStartOffset(0);
+    setLastErrorCode(undefined);
+    setErrorIsRemoteOrExpired(false);
     setPlaybackErrorMsg(null);
     setNativeStatus('idle');
     setNativeErrorMsg(null);
@@ -294,6 +358,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setDrmProxyToggle(Boolean(cleanDrm?.useLicenseProxy));
     setDrmFormError(null);
     hlsMediaRecoveryCountRef.current = 0;
+    hlsNetworkRecoveryCountRef.current = 0;
+    hlsUseWorkerRef.current = true;
+    triedEnginesRef.current = new Set();
+    probedUrlRef.current = null;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
     pendingSeekRef.current = null;
   }, [media?.id, media?.streamUrl, media?.format, media?.playLinkAttached, media?.drm]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -324,11 +394,28 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const activeCandidate = playableCandidates[candidateIdx];
   const rawCandidateUrl = activeCandidate?.url || '';
-  const isHlsStream = Boolean(activeCandidate && isHlsStreamUrl(activeCandidate.url, activeCandidate.format));
-  const isDashStream = Boolean(activeCandidate && isDashStreamUrl(activeCandidate.url, activeCandidate.format));
-  const useShakaEngine = Boolean(
+  const detectedIsHls = Boolean(activeCandidate && isHlsStreamUrl(activeCandidate.url, activeCandidate.format));
+  const detectedIsDash = Boolean(activeCandidate && isDashStreamUrl(activeCandidate.url, activeCandidate.format));
+  const detectedIsMpegTsOrFlv = Boolean(
+    activeCandidate && isMpegTsOrFlvStreamUrl(activeCandidate.url, activeCandidate.format)
+  );
+  const autoShaka = Boolean(
     activeCandidate && shouldUseShakaEngine(activeCandidate.url, activeCandidate.format, localDrm)
   );
+  const activeEngine: PlaybackEngineKind = engineOverride
+    ? engineOverride
+    : autoShaka
+    ? 'dash'
+    : detectedIsHls
+    ? 'hls'
+    : detectedIsMpegTsOrFlv
+    ? 'mpegts'
+    : 'html5';
+  const isHlsStream = activeEngine === 'hls';
+  const isMpegTsStream = activeEngine === 'mpegts';
+  const isTranscodeStream = activeEngine === 'transcode';
+  const useShakaEngine = activeEngine === 'dash';
+  const isDashStream = detectedIsDash;
   const drmBadgeText = getDrmBadgeLabel(localDrm);
   const hasDrmLock = hasDrmConfiguration(localDrm);
 
@@ -347,20 +434,25 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     [rawCandidateUrl, media?.streamUrl, media?.title]
   );
 
-  const isUnsupportedFormatError = isBrowserUnsupportedMediaError(
-    undefined,
-    playbackErrorMsg,
-    rawCandidateUrl,
-    activeCandidate?.format || media?.format
-  );
+  const isUnsupportedFormatError =
+    !errorIsRemoteOrExpired &&
+    isBrowserUnsupportedMediaError(
+      lastErrorCode,
+      playbackErrorMsg,
+      rawCandidateUrl,
+      activeCandidate?.format || media?.format
+    );
 
   const activeStreamUrl = useMemo(() => {
     if (!media || !rawCandidateUrl) return '';
+    if (isTranscodeStream && canUseMediaTranscode()) {
+      return buildMediaTranscodeUrl(rawCandidateUrl, media.sourceUrl || media.detailPageUrl, transcodeStartOffset);
+    }
     if (useProxy && canUseMediaProxy() && !useShakaEngine) {
       return buildMediaProxyUrl(rawCandidateUrl, media.sourceUrl || media.detailPageUrl);
     }
     return rawCandidateUrl;
-  }, [media, rawCandidateUrl, useProxy, useShakaEngine]);
+  }, [media, rawCandidateUrl, useProxy, useShakaEngine, isTranscodeStream, transcodeStartOffset]);
 
   const getActiveMediaEl = (): HTMLMediaElement | null =>
     media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
@@ -616,29 +708,242 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   }, [isViewportFullscreen, isRotatedLandscape, unlockNativeOrientation]);
 
   const triggerPlaybackRecovery = useCallback(
-    (reason: string) => {
-      if (!useProxy && canUseMediaProxy() && rawCandidateUrl) {
-        setUseProxy(true);
+    (reason: string, errCode?: number) => {
+      const el = videoRef.current;
+      const resumePos =
+        (el && Number.isFinite(el.currentTime) ? el.currentTime : 0) +
+        (activeEngine === 'transcode' ? transcodeStartOffset : 0);
+
+      const applyNextStep = (action: ReturnType<typeof selectFallbackRecoveryStep>) => {
+        if (action.kind === 'proxy') {
+          if (resumePos > 1) {
+            pendingSeekRef.current = { time: resumePos, resumePlay: true };
+          }
+          setUseProxy(true);
+          setPlaybackStatus('retrying');
+          setPlaybackErrorMsg(null);
+          setErrorIsRemoteOrExpired(false);
+          flashToast('Retrying via secure media proxy...');
+          return;
+        }
+        if (action.kind === 'engine') {
+          if (action.engine === 'transcode') {
+            pendingSeekRef.current = null;
+            setTranscodeStartOffset(Math.max(0, Math.floor(resumePos)));
+            setUseProxy(false);
+            flashToast('Switching to Compatibility Mode...');
+          } else {
+            if (resumePos > 1) {
+              pendingSeekRef.current = { time: resumePos, resumePlay: true };
+            }
+            if (typeof action.useProxy === 'boolean') {
+              setUseProxy(action.useProxy);
+            }
+            flashToast(
+              action.engine === 'hls'
+                ? 'Trying HLS stream engine...'
+                : action.engine === 'mpegts'
+                ? 'Trying MPEG-TS / FLV engine...'
+                : 'Switching playback engine...'
+            );
+          }
+          triedEnginesRef.current.add(activeEngine);
+          setEngineOverride(action.engine);
+          setPlaybackStatus('retrying');
+          setPlaybackErrorMsg(null);
+          setErrorIsRemoteOrExpired(false);
+          return;
+        }
+        if (action.kind === 'next-candidate') {
+          setCandidateIdx((idx) => idx + 1);
+          setUseProxy(false);
+          setEngineOverride(null);
+          setTranscodeStartOffset(0);
+          setLastErrorCode(undefined);
+          setErrorIsRemoteOrExpired(false);
+          hlsMediaRecoveryCountRef.current = 0;
+          hlsNetworkRecoveryCountRef.current = 0;
+          hlsUseWorkerRef.current = true;
+          triedEnginesRef.current = new Set();
+          probedUrlRef.current = null;
+          pendingSeekRef.current = null;
+          setPlaybackStatus('retrying');
+          setPlaybackErrorMsg(null);
+          flashToast(`Switching stream (${candidateIdx + 2}/${playableCandidates.length})`);
+          return;
+        }
+        setIsPlaying(false);
+        setToastMsg(null);
+        setLastErrorCode(errCode);
+        setPlaybackStatus('error');
+        setPlaybackErrorMsg(reason);
+      };
+
+      // Remember current engine as attempted for this URL
+      triedEnginesRef.current.add(activeEngine);
+
+      // Run a one-shot SSRF-safe magic-byte probe when format/decode fails so we pick the exact right engine
+      // (or report expired/HTML links honestly instead of blaming browser support).
+      const shouldProbe =
+        Boolean(rawCandidateUrl) &&
+        !hasDrmLock &&
+        activeEngine !== 'transcode' &&
+        canUseMediaProxy() &&
+        probedUrlRef.current !== rawCandidateUrl &&
+        (errCode === 4 || errCode === 3);
+
+      if (shouldProbe && media) {
+        probedUrlRef.current = rawCandidateUrl;
         setPlaybackStatus('retrying');
         setPlaybackErrorMsg(null);
-        flashToast('Retrying via secure media proxy...');
+        flashToast('Detecting stream format...');
+
+        probeAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        probeAbortRef.current = ctrl;
+
+        fetch(buildMediaProbeUrl(rawCandidateUrl, media.sourceUrl || media.detailPageUrl), {
+          signal: ctrl.signal,
+        })
+          .then((res) => res.json())
+          .then((probe: {
+            ok?: boolean;
+            statusCode?: number;
+            detectedFormat?: string;
+            ffmpegAvailable?: boolean;
+            error?: string;
+          }) => {
+            if (ctrl.signal.aborted) return;
+
+            if (probe.detectedFormat === 'html') {
+              if (candidateIdx + 1 < playableCandidates.length) {
+                applyNextStep({ kind: 'next-candidate' });
+                return;
+              }
+              setIsPlaying(false);
+              setToastMsg(null);
+              setErrorIsRemoteOrExpired(true);
+              setLastErrorCode(undefined);
+              setPlaybackStatus('error');
+              setPlaybackErrorMsg(
+                'This link returned a webpage instead of a video stream (expired or blocked). Try Re-fetch Link.'
+              );
+              return;
+            }
+
+            if (typeof probe.statusCode === 'number' && probe.statusCode >= 400 && probe.statusCode !== 401 && probe.statusCode !== 403) {
+              if (candidateIdx + 1 < playableCandidates.length) {
+                applyNextStep({ kind: 'next-candidate' });
+                return;
+              }
+              setIsPlaying(false);
+              setToastMsg(null);
+              setErrorIsRemoteOrExpired(true);
+              setLastErrorCode(undefined);
+              setPlaybackStatus('error');
+              setPlaybackErrorMsg(`Remote server returned HTTP ${probe.statusCode}. The link may be expired or removed.`);
+              return;
+            }
+
+            if (probe.detectedFormat === 'hls' && !triedEnginesRef.current.has('hls')) {
+              applyNextStep({ kind: 'engine', engine: 'hls', useProxy: true });
+              return;
+            }
+            if (probe.detectedFormat === 'dash' && !triedEnginesRef.current.has('dash')) {
+              applyNextStep({ kind: 'engine', engine: 'dash', useProxy: false });
+              return;
+            }
+            if (
+              (probe.detectedFormat === 'flv' || probe.detectedFormat === 'mpegts') &&
+              !triedEnginesRef.current.has('mpegts') &&
+              mpegts.isSupported()
+            ) {
+              applyNextStep({ kind: 'engine', engine: 'mpegts', useProxy: true });
+              return;
+            }
+            if (
+              probe.ffmpegAvailable &&
+              canUseMediaTranscode() &&
+              (probe.detectedFormat === 'mkv' ||
+                probe.detectedFormat === 'avi' ||
+                probe.detectedFormat === 'wmv' ||
+                ((probe.detectedFormat === 'flv' || probe.detectedFormat === 'mpegts') && !mpegts.isSupported())) &&
+              !triedEnginesRef.current.has('transcode')
+            ) {
+              applyNextStep({ kind: 'engine', engine: 'transcode', useProxy: false });
+              return;
+            }
+
+            // Fallback to deterministic step planner
+            applyNextStep(
+              selectFallbackRecoveryStep({
+                activeEngine,
+                useProxy,
+                hasDrm: hasDrmLock,
+                isHlsOrDash: detectedIsHls || detectedIsDash,
+                canUseProxy: canUseMediaProxy(),
+                canUseTranscode: canUseMediaTranscode() && Boolean(probe.ffmpegAvailable),
+                canUseHls: Hls.isSupported(),
+                canUseMpegTs: mpegts.isSupported(),
+                triedEngines: triedEnginesRef.current,
+                candidateIdx,
+                totalCandidates: playableCandidates.length,
+                errCode,
+              })
+            );
+          })
+          .catch((err) => {
+            if (ctrl.signal.aborted || err?.name === 'AbortError') return;
+            applyNextStep(
+              selectFallbackRecoveryStep({
+                activeEngine,
+                useProxy,
+                hasDrm: hasDrmLock,
+                isHlsOrDash: detectedIsHls || detectedIsDash,
+                canUseProxy: canUseMediaProxy(),
+                canUseTranscode: canUseMediaTranscode(),
+                canUseHls: Hls.isSupported(),
+                canUseMpegTs: mpegts.isSupported(),
+                triedEngines: triedEnginesRef.current,
+                candidateIdx,
+                totalCandidates: playableCandidates.length,
+                errCode,
+              })
+            );
+          });
         return;
       }
-      if (candidateIdx + 1 < playableCandidates.length) {
-        setCandidateIdx((idx) => idx + 1);
-        setUseProxy(false);
-        hlsMediaRecoveryCountRef.current = 0;
-        setPlaybackStatus('retrying');
-        setPlaybackErrorMsg(null);
-        flashToast(`Switching stream (${candidateIdx + 2}/${playableCandidates.length})`);
-        return;
-      }
-      setIsPlaying(false);
-      setToastMsg(null);
-      setPlaybackStatus('error');
-      setPlaybackErrorMsg(reason);
+
+      applyNextStep(
+        selectFallbackRecoveryStep({
+          activeEngine,
+          useProxy,
+          hasDrm: hasDrmLock,
+          isHlsOrDash: detectedIsHls || detectedIsDash,
+          canUseProxy: canUseMediaProxy(),
+          canUseTranscode: canUseMediaTranscode(),
+          canUseHls: Hls.isSupported(),
+          canUseMpegTs: mpegts.isSupported(),
+          triedEngines: triedEnginesRef.current,
+          candidateIdx,
+          totalCandidates: playableCandidates.length,
+          errCode,
+        })
+      );
     },
-    [useProxy, rawCandidateUrl, candidateIdx, playableCandidates.length, flashToast]
+    [
+      activeEngine,
+      transcodeStartOffset,
+      useProxy,
+      hasDrmLock,
+      detectedIsHls,
+      detectedIsDash,
+      rawCandidateUrl,
+      media,
+      candidateIdx,
+      playableCandidates.length,
+      flashToast,
+    ]
   );
   const triggerPlaybackRecoveryRef = useRef(triggerPlaybackRecovery);
   triggerPlaybackRecoveryRef.current = triggerPlaybackRecovery;
@@ -695,6 +1000,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      }
+      if (mpegtsRef.current) {
+        try {
+          mpegtsRef.current.pause();
+          mpegtsRef.current.unload();
+          mpegtsRef.current.detachMediaElement();
+          mpegtsRef.current.destroy();
+        } catch {}
+        mpegtsRef.current = null;
       }
       if (shakaRef.current) {
         void shakaRef.current.destroy().catch(() => {});
@@ -762,11 +1076,20 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     };
   }, [useNativePlayer, media?.id, rawCandidateUrl, nativeLaunchNonce, vpnConfig?.stealthUserAgent]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Attach Shaka / HLS.js / Direct HTML5 stream
+  // Attach Shaka / HLS.js / MPEG-TS (FLV & TS) / Direct HTML5 / Compatibility Transcode stream
   useEffect(() => {
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
+    }
+    if (mpegtsRef.current) {
+      try {
+        mpegtsRef.current.pause();
+        mpegtsRef.current.unload();
+        mpegtsRef.current.detachMediaElement();
+        mpegtsRef.current.destroy();
+      } catch {}
+      mpegtsRef.current = null;
     }
     if (shakaRef.current) {
       void shakaRef.current.destroy().catch(() => {});
@@ -781,6 +1104,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setPlaybackStatus((prev) => (prev === 'retrying' ? 'retrying' : 'loading'));
     setPlaybackErrorMsg(null);
     hlsMediaRecoveryCountRef.current = 0;
+    hlsNetworkRecoveryCountRef.current = 0;
 
     if (useShakaEngine) {
       if (!shakaPolyfillsInstalled) {
@@ -905,12 +1229,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (isHlsStream) {
       if (Hls.isSupported()) {
         const hls = new Hls({
-          enableWorker: true,
+          enableWorker: hlsUseWorkerRef.current,
           lowLatencyMode: false,
-          emeEnabled: true,
+          emeEnabled: hasDrmLock,
           maxBufferLength: 30,
+          backBufferLength: 60,
+          maxBufferHole: 0.5,
+          nudgeOffset: 0.2,
+          nudgeMaxRetry: 5,
           manifestLoadingTimeOut: 12000,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingMaxRetry: 2,
           fragLoadingTimeOut: 15000,
+          fragLoadingMaxRetry: 3,
         });
         hlsRef.current = hls;
 
@@ -930,17 +1261,53 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!data?.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRecoveryCountRef.current < 1) {
-            hlsMediaRecoveryCountRef.current += 1;
-            hls.recoverMediaError();
+
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRecoveryCountRef.current < 1) {
+            hlsNetworkRecoveryCountRef.current += 1;
+            hls.startLoad();
             return;
           }
+
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hlsMediaRecoveryCountRef.current += 1;
+            if (hlsMediaRecoveryCountRef.current === 1) {
+              hls.recoverMediaError();
+              return;
+            }
+            if (hlsMediaRecoveryCountRef.current === 2) {
+              hls.swapAudioCodec();
+              hls.recoverMediaError();
+              return;
+            }
+            if (hlsMediaRecoveryCountRef.current === 3 && hlsUseWorkerRef.current) {
+              hlsUseWorkerRef.current = false;
+              const cur = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+              if (cur > 1) pendingSeekRef.current = { time: cur, resumePlay: true };
+              hls.destroy();
+              if (hlsRef.current === hls) hlsRef.current = null;
+              setRetryNonce((n) => n + 1);
+              return;
+            }
+          }
+
           hls.destroy();
           if (hlsRef.current === hls) hlsRef.current = null;
+
+          // Graceful fallback to native HLS (Safari/iOS/Android WebView) before error recovery
+          if (el.canPlayType('application/vnd.apple.mpegurl')) {
+            el.src = activeStreamUrl;
+            el.load();
+            el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => {
+              triggerPlaybackRecoveryRef.current('HLS stream failed to decode in this browser.', 3);
+            });
+            return;
+          }
+
           triggerPlaybackRecoveryRef.current(
             data.type === Hls.ErrorTypes.NETWORK_ERROR
               ? 'HLS manifest or video segments could not be reached.'
-              : 'HLS stream failed to decode in this browser.'
+              : 'HLS stream failed to decode in this browser.',
+            data.type === Hls.ErrorTypes.NETWORK_ERROR ? 2 : 3
           );
         });
 
@@ -960,14 +1327,76 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         return;
       }
 
-      triggerPlaybackRecoveryRef.current('HLS playback is not supported in this browser.');
+      triggerPlaybackRecoveryRef.current('HLS playback is not supported in this browser.', 4);
+      return;
+    }
+
+    if (isMpegTsStream) {
+      if (mpegts.isSupported()) {
+        const cleanUrl = rawCandidateUrl.split(/[?#]/)[0].toLowerCase();
+        const isFlv = (activeCandidate?.format || '').toLowerCase() === 'flv' || cleanUrl.endsWith('.flv');
+        const player = mpegts.createPlayer(
+          {
+            type: isFlv ? 'flv' : 'mpegts',
+            url: activeStreamUrl,
+            cors: true,
+          },
+          {
+            enableWorker: false,
+            lazyLoad: false,
+            enableStashBuffer: true,
+            stashInitialSize: 128 * 1024,
+          }
+        );
+        mpegtsRef.current = player;
+
+        player.on(mpegts.Events.ERROR, (errType: string) => {
+          try {
+            player.pause();
+            player.unload();
+            player.detachMediaElement();
+            player.destroy();
+          } catch {}
+          if (mpegtsRef.current === player) mpegtsRef.current = null;
+          const isNet = String(errType || '').toLowerCase().includes('network');
+          triggerPlaybackRecoveryRef.current(
+            isNet ? 'Network error while loading FLV/MPEG-TS stream.' : 'Stream codec requires Compatibility Mode.',
+            isNet ? 2 : 4
+          );
+        });
+
+        player.attachMediaElement(el);
+        player.load();
+        const playRes = player.play();
+        if (playRes && typeof (playRes as Promise<void>).then === 'function') {
+          (playRes as Promise<void>)
+            .then(() => {
+              setPlaybackStatus('ready');
+              setIsPlaying(true);
+              setHasStartedPlayback(true);
+            })
+            .catch(() => setIsPlaying(false));
+        }
+
+        return () => {
+          try {
+            player.pause();
+            player.unload();
+            player.detachMediaElement();
+            player.destroy();
+          } catch {}
+          if (mpegtsRef.current === player) mpegtsRef.current = null;
+        };
+      }
+
+      triggerPlaybackRecoveryRef.current('FLV/MPEG-TS playback is not supported natively in this browser.', 4);
       return;
     }
 
     if (!pendingSeekRef.current) {
       el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
     }
-  }, [useNativePlayer, activeStreamUrl, rawCandidateUrl, isHlsStream, useShakaEngine, localDrmKey, useProxy, isPageCard, isExternalPlayer, media?.id, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [useNativePlayer, activeStreamUrl, rawCandidateUrl, activeEngine, isHlsStream, isMpegTsStream, useShakaEngine, localDrmKey, hasDrmLock, useProxy, isPageCard, isExternalPlayer, media?.id, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Close settings menu on outside click
   useEffect(() => {
@@ -999,25 +1428,38 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const el = media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
       if (!el) return;
       revealControls();
-      const maxDur = el.duration || duration || 0;
-      const target = Math.max(0, Math.min(el.currentTime + seconds, maxDur));
+      const target = computeSkipTargetTime(el.currentTime, seconds, el.duration, duration);
       el.currentTime = target;
       setCurrentTime(target);
       const hint = { side: (seconds < 0 ? 'left' : 'right') as 'left' | 'right', text: seconds < 0 ? '-10s' : '+10s' };
+      if (seekHintTimerRef.current) clearTimeout(seekHintTimerRef.current);
       setSeekGestureHint(hint);
-      setTimeout(() => setSeekGestureHint((prev) => (prev === hint ? null : prev)), 650);
+      seekHintTimerRef.current = setTimeout(() => {
+        seekHintTimerRef.current = null;
+        setSeekGestureHint((prev) => (prev === hint ? null : prev));
+      }, 650);
     },
     [media?.mediaType, duration, revealControls]
   );
 
   const toggleMute = useCallback(() => {
     const el = media?.mediaType === 'audio' ? audioRef.current : videoRef.current;
-    const nextMute = !isMuted;
-    setIsMuted(nextMute);
-    if (el) el.muted = nextMute;
-  }, [media?.mediaType, isMuted]);
+    revealControls();
+    const { nextMuted, nextVolume } = resolveMuteToggleState(isMuted, volume, lastNonZeroVolumeRef.current);
+    if (nextVolume > 0) {
+      lastNonZeroVolumeRef.current = nextVolume;
+    }
+    setIsMuted(nextMuted);
+    setVolume(nextVolume);
+    if (el) {
+      el.volume = nextVolume;
+      el.muted = nextMuted;
+    }
+  }, [media?.mediaType, isMuted, volume, revealControls]);
 
   const handleClose = useCallback(() => {
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
     if (nativeSessionRef.current) {
       void nativeSessionRef.current.cleanup();
       nativeSessionRef.current = null;
@@ -1025,6 +1467,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
+    }
+    if (mpegtsRef.current) {
+      try {
+        mpegtsRef.current.pause();
+        mpegtsRef.current.unload();
+        mpegtsRef.current.detachMediaElement();
+        mpegtsRef.current.destroy();
+      } catch {}
+      mpegtsRef.current = null;
     }
     if (shakaRef.current) {
       void shakaRef.current.destroy().catch(() => {});
@@ -1078,8 +1529,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const rotatedStageStyle = getRotatedLandscapeStageStyle(isRotatedLandscape);
 
   const handleManualRetry = () => {
+    probeAbortRef.current?.abort();
     setCandidateIdx(0);
     setUseProxy(false);
+    setEngineOverride(null);
+    setTranscodeStartOffset(0);
+    setLastErrorCode(undefined);
+    setErrorIsRemoteOrExpired(false);
+    hlsMediaRecoveryCountRef.current = 0;
+    hlsNetworkRecoveryCountRef.current = 0;
+    hlsUseWorkerRef.current = true;
+    triedEnginesRef.current = new Set();
+    probedUrlRef.current = null;
     setPlaybackErrorMsg(null);
     setPlaybackStatus('loading');
     setRetryNonce((n) => n + 1);
@@ -1089,6 +1550,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (!onRefreshMedia || isRefreshingLink) return;
     setIsRefreshingLink(true);
     setPlaybackErrorMsg(null);
+    setErrorIsRemoteOrExpired(false);
     try {
       const updated = await onRefreshMedia(media);
       if (!updated || isUnplayablePageItem(updated)) {
@@ -1097,6 +1559,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       } else {
         setCandidateIdx(0);
         setUseProxy(false);
+        setEngineOverride(null);
+        setTranscodeStartOffset(0);
+        triedEnginesRef.current = new Set();
+        probedUrlRef.current = null;
         setRetryNonce((n) => n + 1);
       }
     } finally {
@@ -1106,16 +1572,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleTimeUpdate = () => {
     const el = getActiveMediaEl();
-    if (el) {
-      setCurrentTime(el.currentTime);
-      setDuration(el.duration || media.duration || 0);
+    if (!el) return;
+    const rawTime = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    setCurrentTime(isTranscodeStream ? rawTime + transcodeStartOffset : rawTime);
+    const nextDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : media.duration || 0;
+    setDuration(nextDur);
+    if (!el.paused && el.readyState >= 2) {
+      setIsPlaying(true);
+      setHasStartedPlayback(true);
+      setPlaybackStatus((prev) => (prev === 'loading' || prev === 'retrying' ? 'ready' : prev));
+      setPlaybackErrorMsg(null);
     }
   };
 
   const handleLoadedMetadata = () => {
     const el = videoRef.current;
     if (!el) return;
-    setDuration(el.duration || media.duration || 0);
+    const nextDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : media.duration || 0;
+    setDuration(nextDur);
     el.playbackRate = playbackRate;
     el.volume = volume;
     el.muted = isMuted;
@@ -1124,8 +1598,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const { time, resumePlay } = pendingSeekRef.current;
       pendingSeekRef.current = null;
       try {
-        el.currentTime = Math.min(time, el.duration || time);
-        setCurrentTime(el.currentTime);
+        el.currentTime = Number.isFinite(el.duration) && el.duration > 0 ? Math.min(time, el.duration) : time;
+        setCurrentTime(isTranscodeStream ? el.currentTime + transcodeStartOffset : el.currentTime);
       } catch {}
       if (resumePlay) {
         el.play().then(() => { setIsPlaying(true); setHasStartedPlayback(true); }).catch(() => setIsPlaying(false));
@@ -1134,20 +1608,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const handleVideoElementError = () => {
-    if ((useShakaEngine && shakaRef.current) || (isHlsStream && hlsRef.current)) return;
+    if ((useShakaEngine && shakaRef.current) || (isHlsStream && hlsRef.current) || (isMpegTsStream && mpegtsRef.current)) {
+      return;
+    }
     const el = videoRef.current;
     const errCode = el?.error?.code;
     const msg =
       errCode === 4
         ? 'Video format or stream source is not supported by this browser.'
+        : errCode === 3
+        ? 'Video stream hit a decoding error in this browser.'
         : errCode === 2
         ? 'Network error while loading the video stream.'
         : 'Video could not be loaded from the remote server.';
-    triggerPlaybackRecovery(msg);
+    triggerPlaybackRecovery(msg, errCode);
   };
 
   const handleAudioElementError = () => {
-    triggerPlaybackRecovery('Audio stream could not be loaded from the remote server.');
+    triggerPlaybackRecovery('Audio stream could not be loaded from the remote server.', 4);
   };
 
   const seekByPointerClientCoords = (clientX: number, clientY: number) => {
@@ -1161,17 +1639,25 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     const ratio = isRotatedLandscape
       ? (clientY - rect.top) / rect.height
       : (clientX - rect.left) / rect.width;
-    const clamped = Math.max(0, Math.min(1, ratio));
-    const maxDur = el.duration || duration || 0;
-    if (maxDur > 0) {
-      const nextTime = clamped * maxDur;
-      el.currentTime = nextTime;
+    const nextTime = computeSeekTimeFromRatio(ratio, el.duration, duration);
+    if (nextTime !== null) {
+      if (isTranscodeStream && (!Number.isFinite(el.duration) || nextTime > el.duration || Math.abs(nextTime - currentTime) > 15)) {
+        setTranscodeStartOffset(Math.floor(nextTime));
+        setCurrentTime(nextTime);
+        setPlaybackStatus('loading');
+        return;
+      }
+      el.currentTime = isTranscodeStream ? Math.max(0, nextTime - transcodeStartOffset) : nextTime;
       setCurrentTime(nextTime);
     }
   };
 
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    revealControls();
     const vol = parseFloat(e.target.value);
+    if (vol > 0) {
+      lastNonZeroVolumeRef.current = vol;
+    }
     setVolume(vol);
     setIsMuted(vol === 0);
     const el = getActiveMediaEl();
@@ -1179,6 +1665,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       el.volume = vol;
       el.muted = vol === 0;
     }
+  };
+
+  const handleVideoStagePointerDown = () => {
+    controlsVisibleBeforePointerDownRef.current = shouldKeepPlayerControlsVisible({
+      showControls,
+      isPlaying,
+      playbackStatus,
+      showSettingsMenu,
+      showQueue,
+      showDrmPanel,
+      isSeeking: isSeeking || isSeekingRef.current,
+      isControlBarHovered: isControlBarHovered || isControlBarHoveredRef.current,
+    });
   };
 
   const handleVideoStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1202,11 +1701,20 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     lastTapRef.current = { time: now, side };
     setShowSettingsMenu(false);
-    setShowControls((prev) => {
-      const next = !prev;
-      if (next) scheduleHideControls(isPlaying);
-      return next;
+
+    const revealedByHoverJustNow = now - revealedByPointerMoveAtRef.current < 350;
+    const nextShow = resolveStageTapShowControls({
+      controlsVisibleBeforeTap: controlsVisibleBeforePointerDownRef.current,
+      revealedByHoverJustNow,
     });
+
+    setShowControls(nextShow);
+    if (nextShow) {
+      scheduleHideControls(isPlaying);
+    } else if (controlsTimeoutRef.current) {
+      clearTimeout(controlsTimeoutRef.current);
+      controlsTimeoutRef.current = null;
+    }
   };
 
   const handleCopyLink = () => {
@@ -1302,8 +1810,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
-  const controlsVisible =
-    showControls || !isPlaying || playbackStatus === 'loading' || playbackStatus === 'retrying' || playbackStatus === 'error' || showSettingsMenu;
+  const controlsVisible = shouldKeepPlayerControlsVisible({
+    showControls,
+    isPlaying,
+    playbackStatus,
+    showSettingsMenu,
+    showQueue,
+    showDrmPanel,
+    isSeeking,
+    isControlBarHovered,
+  });
+
+  const handleControlBarEnter = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse') return;
+    isControlBarHoveredRef.current = true;
+    setIsControlBarHovered(true);
+    revealControls();
+  };
+
+  const handleControlBarLeave = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse') return;
+    isControlBarHoveredRef.current = false;
+    setIsControlBarHovered(false);
+  };
 
   return (
     <div
@@ -1318,7 +1847,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         ref={containerRef}
         id="player-container"
         style={rotatedStageStyle}
-        onMouseMove={() => revealControls()}
+        onPointerMove={(e) => {
+          if (e.pointerType !== 'mouse') return;
+          if (!controlsVisible) {
+            revealedByPointerMoveAtRef.current = Date.now();
+          }
+          revealControls();
+        }}
         className={`relative bg-[#090f1d] overflow-hidden flex flex-col transition-all duration-200 ${
           isRotatedLandscape
             ? 'rounded-none border-0 shadow-none'
@@ -1558,14 +2093,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             <>
               <video
                 ref={videoRef}
-                key={`${media.id}-${useShakaEngine ? 'shaka' : isHlsStream ? 'hls' : activeStreamUrl}-${retryNonce}`}
-                src={isHlsStream || useShakaEngine ? undefined : activeStreamUrl}
+                key={`${media.id}-${activeEngine}-${isTranscodeStream ? transcodeStartOffset : activeStreamUrl}-${retryNonce}`}
+                src={isHlsStream || useShakaEngine || isMpegTsStream ? undefined : activeStreamUrl}
                 poster={safePosterUrl || undefined}
                 playsInline
                 preload="metadata"
                 onLoadStart={() => setPlaybackStatus((prev) => (prev === 'retrying' ? 'retrying' : 'loading'))}
                 onWaiting={() => setPlaybackStatus('loading')}
                 onCanPlay={() => {
+                  setPlaybackStatus('ready');
+                  setPlaybackErrorMsg(null);
+                }}
+                onCanPlayThrough={() => {
                   setPlaybackStatus('ready');
                   setPlaybackErrorMsg(null);
                 }}
@@ -1576,12 +2115,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   setPlaybackStatus('ready');
                   setPlaybackErrorMsg(null);
                 }}
+                onPlaying={() => {
+                  setIsPlaying(true);
+                  setHasStartedPlayback(true);
+                  setPlaybackStatus('ready');
+                  setPlaybackErrorMsg(null);
+                }}
                 onPause={() => setIsPlaying(false)}
+                onVolumeChange={() => {
+                  const el = videoRef.current;
+                  if (!el) return;
+                  if (el.volume > 0) lastNonZeroVolumeRef.current = el.volume;
+                  setVolume(el.volume);
+                  setIsMuted(el.muted);
+                }}
                 onTimeUpdate={handleTimeUpdate}
                 onEnded={() => {
                   setIsPlaying(false);
                   if (seriesContext.nextEpisode) {
                     onSelectFromPlaylist(seriesContext.nextEpisode);
+                  } else {
+                    revealControls();
                   }
                 }}
                 onError={handleVideoElementError}
@@ -1591,6 +2145,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               {/* Single-tap toggle / double-tap seek layer */}
               {playbackStatus !== 'error' && (
                 <div
+                  data-testid="player-stage-surface"
+                  onPointerDown={handleVideoStagePointerDown}
                   onClick={handleVideoStageClick}
                   className="absolute inset-0 z-10 cursor-pointer"
                 />
@@ -1607,13 +2163,21 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 </div>
               )}
 
-              {/* Loading Spinner */}
+              {/* Non-blocking Loading / Rebuffering Indicator */}
               {(playbackStatus === 'loading' || playbackStatus === 'retrying') && (
-                <div className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center bg-black/40">
-                  <div className="px-4 py-2.5 rounded-xl bg-[#090f1d]/90 border border-white/10 flex items-center gap-2.5 text-xs font-medium text-white">
-                    <Loader2 className="w-4 h-4 text-[#3b9eff] animate-spin" />
+                <div
+                  className={`pointer-events-none absolute inset-x-0 z-[15] flex justify-center ${
+                    hasStartedPlayback ? 'top-14' : 'inset-0 items-center bg-black/35'
+                  }`}
+                >
+                  <div className="px-3.5 py-2 rounded-xl bg-[#090f1d]/90 border border-white/10 flex items-center gap-2 text-xs font-medium text-white shadow-lg">
+                    <Loader2 className="w-3.5 h-3.5 text-[#3b9eff] animate-spin" />
                     <span>
-                      {playbackStatus === 'retrying' ? 'Reconnecting stream...' : 'Loading video...'}
+                      {playbackStatus === 'retrying'
+                        ? 'Reconnecting stream...'
+                        : hasStartedPlayback
+                        ? 'Buffering...'
+                        : 'Loading video...'}
                     </span>
                   </div>
                 </div>
@@ -1651,12 +2215,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               {/* Clean Auto-Hiding Cinema Overlay Controls (Top + Center + Bottom) */}
               {!isControlsLocked && playbackStatus !== 'error' && (
                 <div
+                  data-testid="player-controls-overlay"
+                  data-controls-visible={controlsVisible ? 'true' : 'false'}
                   className={`absolute inset-0 z-20 pointer-events-none flex flex-col justify-between transition-opacity duration-200 ${
                     controlsVisible ? 'opacity-100' : 'opacity-0'
                   }`}
                 >
                   {/* Top Overlay Header */}
                   <div
+                    onPointerEnter={handleControlBarEnter}
+                    onPointerLeave={handleControlBarLeave}
+                    onPointerDownCapture={revealControls}
                     className={`bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3 sm:px-4 pt-3 pb-6 flex items-center justify-between gap-2 ${
                       controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
                     }`}
@@ -1843,6 +2412,62 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                               </div>
                             </div>
 
+                            {/* Playback Engine (Auto / HLS / MPEG-TS / Compatibility Mode) */}
+                            {!hasDrmLock && (
+                              <div className="space-y-1.5 border-t border-white/[0.08] pt-2.5">
+                                <p className="text-[11px] font-semibold text-slate-400">Video Engine</p>
+                                <div className="grid grid-cols-3 gap-1">
+                                  {(
+                                    [
+                                      { id: null, label: 'Auto' },
+                                      { id: 'html5', label: 'HTML5' },
+                                      { id: 'hls', label: 'HLS' },
+                                      { id: 'mpegts', label: 'TS / FLV' },
+                                      ...(canUseMediaTranscode() && !detectedIsHls && !detectedIsDash
+                                        ? [{ id: 'transcode' as PlaybackEngineKind, label: 'Compat' }]
+                                        : []),
+                                    ] as Array<{ id: PlaybackEngineKind | null; label: string }>
+                                  ).map((eng) => {
+                                    const selected = eng.id === null ? engineOverride === null : engineOverride === eng.id;
+                                    return (
+                                      <button
+                                        key={eng.label}
+                                        type="button"
+                                        onClick={() => {
+                                          const el = videoRef.current;
+                                          const cur =
+                                            (el && Number.isFinite(el.currentTime) ? el.currentTime : 0) +
+                                            (activeEngine === 'transcode' ? transcodeStartOffset : 0);
+                                          setShowSettingsMenu(false);
+                                          setPlaybackErrorMsg(null);
+                                          setErrorIsRemoteOrExpired(false);
+                                          setPlaybackStatus('loading');
+                                          if (eng.id === 'transcode') {
+                                            setTranscodeStartOffset(Math.max(0, Math.floor(cur)));
+                                            setUseProxy(false);
+                                            pendingSeekRef.current = null;
+                                          } else {
+                                            if (cur > 1) pendingSeekRef.current = { time: cur, resumePlay: true };
+                                            setTranscodeStartOffset(0);
+                                            if (eng.id === 'hls' || eng.id === 'mpegts') setUseProxy(canUseMediaProxy());
+                                          }
+                                          setEngineOverride(eng.id);
+                                          flashToast(`Engine: ${eng.label}`);
+                                        }}
+                                        className={`h-7 px-1.5 rounded-md text-[11px] font-semibold truncate transition cursor-pointer ${
+                                          selected
+                                            ? 'bg-[#1d7bf5] text-white'
+                                            : 'bg-white/[0.08] hover:bg-white/[0.15] text-slate-200'
+                                        }`}
+                                      >
+                                        {eng.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
                             {/* Extra Tools */}
                             <div className="space-y-1 border-t border-white/[0.08] pt-2.5">
                               <button
@@ -1902,13 +2527,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Center Clean Touch Playback Controls */}
-                  {playbackStatus !== 'loading' && playbackStatus !== 'retrying' && (
-                    <div
-                      className={`flex items-center justify-center gap-4 sm:gap-7 ${
-                        controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-                      }`}
-                    >
+                  {/* Center Clean Touch Playback Controls (remain accessible while buffering mid-playback) */}
+                  {(hasStartedPlayback || (playbackStatus !== 'loading' && playbackStatus !== 'retrying')) && (
+                    <div className="flex items-center justify-center pointer-events-none">
+                      <div
+                        onPointerEnter={handleControlBarEnter}
+                        onPointerLeave={handleControlBarLeave}
+                        onPointerDownCapture={revealControls}
+                        className={`inline-flex items-center justify-center gap-4 sm:gap-7 ${
+                          controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                        }`}
+                      >
                       {seriesContext.prevEpisode && (
                         <button
                           type="button"
@@ -1974,11 +2603,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                           <SkipForward className="w-4 h-4" />
                         </button>
                       )}
+                      </div>
                     </div>
                   )}
 
                   {/* Bottom Gradient Control Bar */}
                   <div
+                    onPointerEnter={handleControlBarEnter}
+                    onPointerLeave={handleControlBarLeave}
+                    onPointerDownCapture={revealControls}
                     className={`bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3 sm:px-4 pb-3 pt-8 space-y-2 ${
                       controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
                     }`}
@@ -1995,7 +2628,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         aria-valuemax={Math.round(duration || 100)}
                         aria-valuenow={Math.round(currentTime)}
                         onPointerDown={(e) => {
+                          e.stopPropagation();
                           isSeekingRef.current = true;
+                          setIsSeeking(true);
+                          revealControls();
                           (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
                           seekByPointerClientCoords(e.clientX, e.clientY);
                         }}
@@ -2005,9 +2641,40 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         }}
                         onPointerUp={() => {
                           isSeekingRef.current = false;
+                          setIsSeeking(false);
+                          scheduleHideControls(isPlaying);
                         }}
                         onPointerCancel={() => {
                           isSeekingRef.current = false;
+                          setIsSeeking(false);
+                          scheduleHideControls(isPlaying);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'ArrowLeft') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            skipTime(-5);
+                          } else if (e.key === 'ArrowRight') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            skipTime(5);
+                          } else if (e.key === 'Home') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const el = getActiveMediaEl();
+                            if (el) {
+                              el.currentTime = 0;
+                              setCurrentTime(0);
+                            }
+                          } else if (e.key === 'End' && duration > 0) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const el = getActiveMediaEl();
+                            if (el) {
+                              el.currentTime = duration;
+                              setCurrentTime(duration);
+                            }
+                          }
                         }}
                         className="group/bar relative h-5 flex items-center cursor-pointer touch-none"
                       >
@@ -2028,9 +2695,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         <div className="flex items-center gap-2 sm:gap-3">
                           <button
                             type="button"
-                            onClick={togglePlay}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              togglePlay();
+                            }}
                             aria-label={isPlaying ? 'Pause' : 'Play'}
-                            className="hidden sm:inline-flex p-1.5 rounded-lg hover:bg-white/10 text-white cursor-pointer"
+                            className="inline-flex p-1.5 rounded-lg hover:bg-white/10 text-white cursor-pointer"
                           >
                             {isPlaying ? <Pause className="w-4 h-4 fill-white" /> : <Play className="w-4 h-4 fill-white" />}
                           </button>
@@ -2117,7 +2787,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
               {/* Honest Error Recovery Overlay */}
               {playbackStatus === 'error' && (
-                <div className="absolute inset-0 z-[25] flex flex-col items-center justify-center p-6 text-center bg-[#070b14]/94 space-y-4">
+                <div className="absolute inset-0 z-[25] flex flex-col items-center justify-center p-4 sm:p-6 text-center bg-[#070b14]/94 space-y-3 sm:space-y-4">
                   <button
                     type="button"
                     onClick={handleClose}
@@ -2126,20 +2796,55 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   >
                     <X className="w-4 h-4" />
                   </button>
-                  <div className="w-11 h-11 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
+                  <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
                     <AlertTriangle className="w-5 h-5 text-amber-300" />
                   </div>
                   <div className="space-y-1 max-w-md">
                     <p className="text-sm font-semibold text-white">
-                      {isUnsupportedFormatError ? 'Format not supported by Web browser' : 'Unable to play this video stream'}
+                      {errorIsRemoteOrExpired
+                        ? 'Stream link unavailable or blocked'
+                        : isUnsupportedFormatError
+                        ? isTranscodeStream
+                          ? 'Unable to play this video stream'
+                          : 'Format not supported by Web browser'
+                        : 'Unable to play this video stream'}
                     </p>
                     <p className="text-xs text-slate-400">
-                      {isUnsupportedFormatError
-                        ? 'This format requires Native ExoPlayer or an external Android video player (VLC / MX Player).'
+                      {errorIsRemoteOrExpired
+                        ? playbackErrorMsg || 'The remote server blocked playback or returned a webpage instead of video.'
+                        : isUnsupportedFormatError
+                        ? isTranscodeStream
+                          ? 'Compatibility Mode could not read this stream (the remote link may be broken or blocked). Try Re-fetch Link or VLC / MX Player.'
+                          : 'This format could not be decoded natively. Try Compatibility Mode, Native ExoPlayer, or VLC / MX Player.'
                         : playbackErrorMsg || 'The remote host blocked playback or returned an unsupported stream.'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
+                    {!errorIsRemoteOrExpired &&
+                      canUseMediaTranscode() &&
+                      !hasDrmLock &&
+                      !detectedIsHls &&
+                      !detectedIsDash &&
+                      activeEngine !== 'transcode' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const el = videoRef.current;
+                            const cur = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+                            setTranscodeStartOffset(Math.max(0, Math.floor(cur)));
+                            setEngineOverride('transcode');
+                            setUseProxy(false);
+                            setErrorIsRemoteOrExpired(false);
+                            setPlaybackStatus('retrying');
+                            setPlaybackErrorMsg(null);
+                            flashToast('Starting Compatibility Mode...');
+                          }}
+                          className="h-9 px-3.5 rounded-lg bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Compatibility Mode
+                        </button>
+                      )}
                     {isNativeAndroid && !hasDrmLock && (
                       <button
                         type="button"
@@ -2154,7 +2859,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       <a
                         href={externalIntentUrl}
                         className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition ${
-                          !isNativeAndroid ? 'bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white' : 'bg-white/[0.08] hover:bg-white/[0.15] text-white'
+                          !isNativeAndroid && errorIsRemoteOrExpired === false && !canUseMediaTranscode()
+                            ? 'bg-[#1d7bf5] hover:bg-[#3b8ef7] text-white'
+                            : 'bg-white/[0.08] hover:bg-white/[0.15] text-white'
                         }`}
                       >
                         <span>Open in External App (VLC / MX)</span>
@@ -2169,13 +2876,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       <RefreshCw className="w-3.5 h-3.5" />
                       Retry
                     </button>
-                    {!useProxy && canUseMediaProxy() && (
+                    {!useProxy && canUseMediaProxy() && activeEngine !== 'transcode' && (
                       <button
                         type="button"
                         onClick={() => {
                           setUseProxy(true);
                           setPlaybackStatus('retrying');
                           setPlaybackErrorMsg(null);
+                          setErrorIsRemoteOrExpired(false);
                         }}
                         className="h-9 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-xs font-semibold transition cursor-pointer"
                       >
@@ -2241,7 +2949,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 <span>· {(activeCandidate?.format || media.format).toUpperCase()}</span>
                 {activeQualityOption && <span>· {activeQualityOption.shortLabel}</span>}
                 {drmBadgeText && <span>· {drmBadgeText}</span>}
-                {useProxy && <span>· Proxied</span>}
+                {isTranscodeStream && <span className="text-[#6db5ff]">· Compatible Mode</span>}
+                {isMpegTsStream && <span>· MPEG-TS/FLV</span>}
+                {useProxy && !isTranscodeStream && <span>· Proxied</span>}
                 {hasStartedPlayback && autoRotateEnabled && <span>· Auto-Rotate On</span>}
               </div>
 

@@ -236,3 +236,88 @@ export function getRotatedLandscapeStageStyle(active: boolean): RotatedStageStyl
   };
 }
 
+export interface PlayerControlVisibilityParams {
+  showControls: boolean;
+  isPlaying: boolean;
+  playbackStatus: 'idle' | 'loading' | 'ready' | 'retrying' | 'error';
+  showSettingsMenu: boolean;
+  showQueue: boolean;
+  showDrmPanel: boolean;
+  isSeeking: boolean;
+  isControlBarHovered: boolean;
+}
+
+export function shouldHoldControlsOpen(params: Omit<PlayerControlVisibilityParams, 'showControls' | 'playbackStatus'> & { isPlaying: boolean; playbackStatus?: PlayerControlVisibilityParams['playbackStatus'] }): boolean {
+  if (!params.isPlaying) return true;
+  if (params.showSettingsMenu || params.showQueue || params.showDrmPanel) return true;
+  if (params.isSeeking || params.isControlBarHovered) return true;
+  if (params.playbackStatus === 'error') return true;
+  return false;
+}
+
+export function shouldKeepPlayerControlsVisible(params: PlayerControlVisibilityParams): boolean {
+  if (params.showControls) return true;
+  return shouldHoldControlsOpen(params);
+}
+
+/**
+ * Prevents synthetic mousemove/pointermove events right before a tap/click from flipping
+ * freshly revealed controls straight back to hidden.
+ */
+export function resolveStageTapShowControls(params: {
+  controlsVisibleBeforeTap: boolean;
+  revealedByHoverJustNow: boolean;
+}): boolean {
+  if (!params.controlsVisibleBeforeTap) return true;
+  if (params.revealedByHoverJustNow) return true;
+  return false;
+}
+
+export function resolveMuteToggleState(
+  isMuted: boolean,
+  currentVolume: number,
+  lastNonZeroVolume = 0.8
+): { nextMuted: boolean; nextVolume: number } {
+  const safeLast = Number.isFinite(lastNonZeroVolume) && lastNonZeroVolume > 0 ? Math.min(1, lastNonZeroVolume) : 0.8;
+  const safeCurrent = Number.isFinite(currentVolume) ? Math.max(0, Math.min(1, currentVolume)) : 0;
+  if (!isMuted && safeCurrent > 0) {
+    return { nextMuted: true, nextVolume: safeCurrent };
+  }
+  return {
+    nextMuted: false,
+    nextVolume: safeCurrent > 0 ? safeCurrent : safeLast,
+  };
+}
+
+export function computeSeekTimeFromRatio(
+  ratio: number,
+  mediaDuration: number,
+  fallbackDuration = 0
+): number | null {
+  const maxDur =
+    Number.isFinite(mediaDuration) && mediaDuration > 0
+      ? mediaDuration
+      : Number.isFinite(fallbackDuration) && fallbackDuration > 0
+      ? fallbackDuration
+      : 0;
+  if (maxDur <= 0 || !Number.isFinite(ratio)) return null;
+  const clamped = Math.max(0, Math.min(1, ratio));
+  return clamped * maxDur;
+}
+
+export function computeSkipTargetTime(
+  currentTime: number,
+  deltaSeconds: number,
+  mediaDuration: number,
+  fallbackDuration = 0
+): number {
+  const safeCurrent = Number.isFinite(currentTime) && currentTime >= 0 ? currentTime : 0;
+  const maxDur =
+    Number.isFinite(mediaDuration) && mediaDuration > 0
+      ? mediaDuration
+      : Number.isFinite(fallbackDuration) && fallbackDuration > 0
+      ? fallbackDuration
+      : 0;
+  if (maxDur <= 0) return Math.max(0, safeCurrent + deltaSeconds);
+  return Math.max(0, Math.min(safeCurrent + deltaSeconds, maxDur));
+}

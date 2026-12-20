@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isHlsStreamUrl,
+  isMpegTsOrFlvStreamUrl,
+  isLegacyContainerUrl,
   isUnplayablePageItem,
   isExternalEmbedItem,
   isAllowedMediaProxyContentType,
+  inferSafeMediaContentType,
+  sniffMediaStreamFormat,
+  selectFallbackRecoveryStep,
   collectPlayableFallbackCandidates,
   rewriteHlsManifestForProxy,
 } from '../utils/playbackRecovery.ts';
@@ -44,6 +49,138 @@ test('isHlsStreamUrl identifies HLS manifests regardless of query strings', () =
   assert.equal(isHlsStreamUrl('https://cdn.example.org/movie.mp4', 'mp4'), false);
 });
 
+test('isMpegTsOrFlvStreamUrl and isLegacyContainerUrl detect broadcast and legacy formats accurately', () => {
+  assert.equal(isMpegTsOrFlvStreamUrl('https://cdn.example.org/live/channel.flv?t=1', 'mp4'), true);
+  assert.equal(isMpegTsOrFlvStreamUrl('https://cdn.example.org/live/channel.ts', 'mp4'), true);
+  assert.equal(isMpegTsOrFlvStreamUrl('https://cdn.example.org/live/channel.m2ts', ''), true);
+  assert.equal(isMpegTsOrFlvStreamUrl('https://cdn.example.org/live/master.m3u8?ext=.ts', 'hls'), false);
+  assert.equal(isMpegTsOrFlvStreamUrl('https://cdn.example.org/movie.mp4', 'mp4'), false);
+
+  assert.equal(isLegacyContainerUrl('https://cdn.example.org/movie.mkv', 'mkv'), true);
+  assert.equal(isLegacyContainerUrl('https://cdn.example.org/clip.avi?dl=1', ''), true);
+  assert.equal(isLegacyContainerUrl('https://cdn.example.org/clip.wmv', ''), true);
+  assert.equal(isLegacyContainerUrl('https://cdn.example.org/clip.mp4', 'mp4'), false);
+});
+
+test('sniffMediaStreamFormat detects HLS, DASH, FLV, MPEG-TS, MP4, WebM, MKV, AVI, OGG, WMV, and disguised HTML', () => {
+  const enc = (s: string) => Uint8Array.from(Buffer.from(s, 'latin1'));
+
+  assert.deepEqual(sniffMediaStreamFormat(enc('#EXTM3U\n#EXT-X-VERSION:3\n')), {
+    kind: 'hls',
+    mimeType: 'application/vnd.apple.mpegurl',
+  });
+  assert.deepEqual(sniffMediaStreamFormat(enc('<?xml version="1.0"?><MPD type="static">')), {
+    kind: 'dash',
+    mimeType: 'application/dash+xml',
+  });
+  assert.deepEqual(sniffMediaStreamFormat(enc('<!DOCTYPE html><html><body>Expired</body></html>')), {
+    kind: 'html',
+    mimeType: 'text/html',
+  });
+  assert.deepEqual(sniffMediaStreamFormat(Uint8Array.from([0x46, 0x4c, 0x56, 0x01, 0x05])), {
+    kind: 'flv',
+    mimeType: 'video/x-flv',
+  });
+  assert.deepEqual(
+    sniffMediaStreamFormat(Uint8Array.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])),
+    { kind: 'mp4', mimeType: 'video/mp4' }
+  );
+  assert.deepEqual(
+    sniffMediaStreamFormat(Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, ...enc('webm')])),
+    { kind: 'webm', mimeType: 'video/webm' }
+  );
+  assert.deepEqual(
+    sniffMediaStreamFormat(Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, ...enc('matroska')])),
+    { kind: 'mkv', mimeType: 'video/x-matroska' }
+  );
+  assert.deepEqual(
+    sniffMediaStreamFormat(Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x41, 0x56, 0x49, 0x20])),
+    { kind: 'avi', mimeType: 'video/x-msvideo' }
+  );
+  assert.deepEqual(sniffMediaStreamFormat(enc('OggS\x00\x02')), {
+    kind: 'ogg',
+    mimeType: 'video/ogg',
+  });
+
+  // MPEG-TS 188-byte sync pattern
+  const tsBuf = new Uint8Array(377);
+  tsBuf[0] = 0x47;
+  tsBuf[188] = 0x47;
+  tsBuf[376] = 0x47;
+  assert.deepEqual(sniffMediaStreamFormat(tsBuf), {
+    kind: 'mpegts',
+    mimeType: 'video/mp2t',
+  });
+});
+
+test('inferSafeMediaContentType returns accurate MIME types for legacy and modern containers', () => {
+  assert.equal(inferSafeMediaContentType('https://cdn.example.org/a.mkv'), 'video/x-matroska');
+  assert.equal(inferSafeMediaContentType('https://cdn.example.org/a.flv'), 'video/x-flv');
+  assert.equal(inferSafeMediaContentType('https://cdn.example.org/a.avi'), 'video/x-msvideo');
+  assert.equal(inferSafeMediaContentType('https://cdn.example.org/a.wmv'), 'video/x-ms-wmv');
+  assert.equal(inferSafeMediaContentType('https://cdn.example.org/a.3gp'), 'video/3gpp');
+  assert.equal(inferSafeMediaContentType('https://cdn.example.org/a.m2ts', 'application/octet-stream'), 'video/mp2t');
+});
+
+test('selectFallbackRecoveryStep escalates proxy -> HLS -> MPEG-TS -> transcode -> mirror -> error cleanly', () => {
+  const base = {
+    activeEngine: 'html5' as const,
+    useProxy: false,
+    hasDrm: false,
+    isHlsOrDash: false,
+    canUseProxy: true,
+    canUseTranscode: true,
+    canUseHls: true,
+    canUseMpegTs: true,
+    triedEngines: new Set<'html5' | 'hls' | 'dash' | 'mpegts' | 'transcode'>(),
+    candidateIdx: 0,
+    totalCandidates: 2,
+    errCode: 4,
+  };
+
+  assert.deepEqual(selectFallbackRecoveryStep(base), { kind: 'proxy' });
+  assert.deepEqual(selectFallbackRecoveryStep({ ...base, useProxy: true }), {
+    kind: 'engine',
+    engine: 'hls',
+    useProxy: true,
+  });
+  assert.deepEqual(
+    selectFallbackRecoveryStep({
+      ...base,
+      useProxy: true,
+      triedEngines: new Set(['html5', 'hls']),
+    }),
+    { kind: 'engine', engine: 'mpegts', useProxy: true }
+  );
+  assert.deepEqual(
+    selectFallbackRecoveryStep({
+      ...base,
+      useProxy: true,
+      triedEngines: new Set(['html5', 'hls', 'mpegts']),
+    }),
+    { kind: 'engine', engine: 'transcode', useProxy: false }
+  );
+  // DRM streams must never route through FFmpeg transcode
+  assert.deepEqual(
+    selectFallbackRecoveryStep({
+      ...base,
+      useProxy: true,
+      hasDrm: true,
+      triedEngines: new Set(['html5', 'hls', 'mpegts']),
+    }),
+    { kind: 'next-candidate' }
+  );
+  assert.deepEqual(
+    selectFallbackRecoveryStep({
+      ...base,
+      useProxy: true,
+      candidateIdx: 1,
+      triedEngines: new Set(['html5', 'hls', 'mpegts', 'transcode']),
+    }),
+    { kind: 'error' }
+  );
+});
+
 test('isUnplayablePageItem and isExternalEmbedItem prevent raw HTML or iframe pages from hitting <video src>', () => {
   assert.equal(isUnplayablePageItem(makeMedia({ format: 'page', sourceKind: 'catalog', playLinkAttached: false })), true);
   assert.equal(isUnplayablePageItem(makeMedia({ format: 'mp4', sourceKind: 'catalog', playLinkAttached: false })), true);
@@ -68,6 +205,10 @@ test('isAllowedMediaProxyContentType rejects HTML/SVG/JS while normalizing video
   const tsSeg = isAllowedMediaProxyContentType('application/octet-stream', 'https://cdn.example.org/hls/seg01.ts');
   assert.equal(tsSeg.allowed, true);
   assert.equal(tsSeg.normalizedType, 'video/mp2t');
+
+  const mkvStream = isAllowedMediaProxyContentType('application/octet-stream', 'https://cdn.example.org/video.mkv');
+  assert.equal(mkvStream.allowed, true);
+  assert.equal(mkvStream.normalizedType, 'video/x-matroska');
 });
 
 test('collectPlayableFallbackCandidates orders preferred quality, main stream, variants, and playlist mirrors safely', () => {

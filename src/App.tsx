@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { Home, LayoutGrid, Bookmark, Globe, Plus, Loader2, Square, AlertCircle, Check } from 'lucide-react';
+import { Home, LayoutGrid, Bookmark, Globe, Plus, Loader2, Square, AlertCircle, Check, Github } from 'lucide-react';
 import { Header, OttTab } from './components/Header.tsx';
 import { HeroBanner } from './components/HeroBanner.tsx';
 import { MediaCarousel } from './components/MediaCarousel.tsx';
@@ -7,6 +7,7 @@ import { VideoPreviewSurface } from './components/VideoPreviewSurface.tsx';
 import { CategoriesView } from './components/CategoriesView.tsx';
 import { PlaylistsView } from './components/PlaylistsView.tsx';
 import { SourcesDrawerModal, SyncProgressState } from './components/SourcesDrawerModal.tsx';
+import { GitHubConfigModal } from './components/GitHubConfigModal.tsx';
 import { VideoPlayerModal } from './components/VideoPlayerModal.tsx';
 import { SeriesOrganizerSection } from './components/SeriesOrganizerSection.tsx';
 import { ServerSettingsModal } from './components/ServerSettingsModal.tsx';
@@ -15,7 +16,7 @@ import { AppLockSettingsModal } from './components/AppLockSettingsModal.tsx';
 import { VpnManagerModal } from './components/VpnManagerModal.tsx';
 import emptyHeroBackdrop from './assets/images/cinema_empty_hero_1797630884142.jpg';
 import { isSafeHttpUrl, getSafeMediaUrl, isDirectVideoPreviewUrl } from './utils/safeUrl.ts';
-import { isNativeAndroidApp } from './utils/apiClient.ts';
+import { isNativeAndroidApp, apiUrl, safeParseJsonResponse } from './utils/apiClient.ts';
 import {
   ensureItemEpisodeMetadata,
   groupSeriesAndEpisodes,
@@ -39,6 +40,7 @@ import { runScraperRequest, resolveItemRequest } from './services/scraperApi.ts'
 import {
   MAX_SAVED_SOURCES,
   normalizeSourceUrl,
+  isGitHubStreamingUrl,
   canAddSource,
   createSavedSource,
   filterVideoOnlyItems,
@@ -51,14 +53,30 @@ import {
   planCategoryUrlsToAutoLoad,
   buildCategoryShelves,
   groupShelvesBySource,
+  DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  findSourcesDueForAutoUpdate,
+  loadStoredAutoUpdateEnabled,
+  saveStoredAutoUpdateEnabled,
+  shouldRunBackgroundAutoUpdate,
 } from './utils/sourceManager.ts';
 import {
   DrmConfig,
+  GitHubRepoAnalysisResult,
   MediaItem,
+  OttCategoryHub,
   SavedWebsiteSource,
+  ScraperConfig,
   SiteCategory,
   VpnConfig,
 } from './types/index.ts';
+import { extractCategoryFacets, filterCategoryShelves } from './utils/categoryTaxonomy.ts';
+import {
+  applyCategoryRulesToItems,
+  getEffectiveScraperTimeoutMs,
+  loadStoredScraperConfig,
+  saveStoredScraperConfig,
+  SCRAPER_CONFIG_STORAGE_KEY,
+} from './utils/scraperConfig.ts';
 
 const STORAGE_SOURCES = 'securestream_saved_sources_v1';
 const STORAGE_MEDIA = 'securestream_media';
@@ -194,14 +212,19 @@ export default function App() {
 
   const [currentTab, setCurrentTab] = useState<OttTab>('home');
   const [activeSourceFilter, setActiveSourceFilter] = useState<string>('all');
+  const [activeHubFilter, setActiveHubFilter] = useState<'all' | OttCategoryHub>('all');
   const [selectedCategoryKey, setSelectedCategoryKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeMediaForPlayer, setActiveMediaForPlayer] = useState<MediaItem | null>(null);
   const [isResolvingPlayer, setIsResolvingPlayer] = useState<boolean>(false);
   const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
   const [isSourcesOpen, setIsSourcesOpen] = useState<boolean>(false);
+  const [isGitHubConfigOpen, setIsGitHubConfigOpen] = useState<boolean>(false);
+  const [pendingGitHubAnalysis, setPendingGitHubAnalysis] = useState<GitHubRepoAnalysisResult | null>(null);
   const [isServerModalOpen, setIsServerModalOpen] = useState<boolean>(false);
+  const [activeScraperConfig, setActiveScraperConfig] = useState<ScraperConfig | null>(() => loadStoredScraperConfig());
   const [syncProgress, setSyncProgress] = useState<SyncProgressState | null>(null);
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => loadStoredAutoUpdateEnabled());
   const [emptyUrlInput, setEmptyUrlInput] = useState<string>('');
   const [emptyFormError, setEmptyFormError] = useState<string | null>(null);
 
@@ -210,9 +233,77 @@ export default function App() {
   const playRequestSeqRef = useRef<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
   const mediaListRef = useRef<MediaItem[]>(mediaList);
+  const savedSourcesRef = useRef<SavedWebsiteSource[]>(savedSources);
+  const syncProgressRef = useRef<SyncProgressState | null>(syncProgress);
+  const activeMediaRef = useRef<MediaItem | null>(activeMediaForPlayer);
+  const autoUpdateEnabledRef = useRef<boolean>(autoUpdateEnabled);
+  const activeScraperConfigRef = useRef<ScraperConfig | null>(activeScraperConfig);
+  const lastAutoCheckMapRef = useRef<Record<string, number>>({});
+  const autoSyncRunningRef = useRef<boolean>(false);
+
   useEffect(() => {
     mediaListRef.current = mediaList;
   }, [mediaList]);
+  useEffect(() => {
+    savedSourcesRef.current = savedSources;
+  }, [savedSources]);
+  useEffect(() => {
+    syncProgressRef.current = syncProgress;
+  }, [syncProgress]);
+  useEffect(() => {
+    activeMediaRef.current = activeMediaForPlayer;
+  }, [activeMediaForPlayer]);
+  useEffect(() => {
+    autoUpdateEnabledRef.current = autoUpdateEnabled;
+  }, [autoUpdateEnabled]);
+  useEffect(() => {
+    activeScraperConfigRef.current = activeScraperConfig;
+  }, [activeScraperConfig]);
+
+  const handleApplyScraperConfig = useCallback((config: ScraperConfig) => {
+    setActiveScraperConfig(config);
+    activeScraperConfigRef.current = config;
+    saveStoredScraperConfig(config);
+    setMediaList((prev) => applyCategoryRulesToItems(prev, config));
+  }, []);
+
+  const handleResetScraperConfig = useCallback(() => {
+    setActiveScraperConfig(null);
+    activeScraperConfigRef.current = null;
+    saveStoredScraperConfig(null);
+  }, []);
+
+  const handleImportGitHubMediaItems = useCallback((items: MediaItem[], label: string): number => {
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    const cleanSourceName = label.trim().slice(0, 48) || 'GitHub';
+    const tagged = applyCategoryRulesToItems(
+      items.map((item) => ({
+        ...item,
+        sourceName: item.sourceName || cleanSourceName,
+        playLinkAttached: true,
+      })),
+      activeScraperConfigRef.current
+    );
+    const prev = mediaListRef.current;
+    const merged = dedupeVideoItems(prev, tagged);
+    const addedCount = Math.max(0, merged.length - prev.length);
+    mediaListRef.current = merged;
+    setMediaList(merged);
+    return addedCount;
+  }, []);
+
+  const handleClearGitHubStreams = useCallback(() => {
+    setMediaList((prev) => prev.filter((item) => !item.sourceId?.startsWith('github:')));
+  }, []);
+
+  const handleToggleAutoUpdate = useCallback(() => {
+    setAutoUpdateEnabled((prev) => {
+      const next = !prev;
+      autoUpdateEnabledRef.current = next;
+      saveStoredAutoUpdateEnabled(next);
+      return next;
+    });
+  }, []);
 
   const persistAppLockConfig = useCallback((next: AppLockConfig | null) => {
     setAppLockConfig(next);
@@ -233,6 +324,7 @@ export default function App() {
     setActivePreviewId(null);
     setActiveMediaForPlayer(null);
     setIsSourcesOpen(false);
+    setIsGitHubConfigOpen(false);
     setIsServerModalOpen(false);
     setIsAppLockModalOpen(false);
     setIsVpnModalOpen(false);
@@ -252,13 +344,17 @@ export default function App() {
     setActiveMediaForPlayer(null);
     setActivePreviewId(null);
     setSyncProgress(null);
+    lastAutoCheckMapRef.current = {};
     try {
       localStorage.removeItem(STORAGE_SOURCES);
       localStorage.removeItem(STORAGE_MEDIA);
       localStorage.removeItem(STORAGE_CATEGORIES);
       localStorage.removeItem(STORAGE_WATCHLIST);
       localStorage.removeItem(PREFERRED_QUALITY_STORAGE_KEY);
+      localStorage.removeItem(SCRAPER_CONFIG_STORAGE_KEY);
     } catch {}
+    setActiveScraperConfig(null);
+    activeScraperConfigRef.current = null;
   }, []);
 
   const handleForgotPinReset = useCallback(() => {
@@ -384,10 +480,13 @@ export default function App() {
       initialSourceLibrary: MediaItem[],
       discoveredCatCount: number,
       pagesCrawledCount: number,
-      signal: AbortSignal
+      signal: AbortSignal,
+      includeRetryable = false,
+      maxLinksToResolve = 80,
+      background = false
     ): Promise<MediaItem[]> => {
       let currentLibrary = initialSourceLibrary;
-      const toResolve = planCatalogItemsToResolve(currentLibrary, source.id, 80);
+      const toResolve = planCatalogItemsToResolve(currentLibrary, source.id, maxLinksToResolve, includeRetryable);
       if (toResolve.length === 0) return currentLibrary;
 
       let attachedCount = 0;
@@ -396,6 +495,7 @@ export default function App() {
 
       for (let i = 0; i < totalLinks; i += BATCH_SIZE) {
         if (stopFlagRef.current || signal.aborted) break;
+        if (background && activeMediaRef.current) break;
         const batch = toResolve.slice(i, i + BATCH_SIZE);
         const statsNow = computeLibraryStats(currentLibrary);
 
@@ -503,10 +603,12 @@ export default function App() {
    * 3) Find & attach playable video links back onto the library entries in-place
    */
   const syncSingleSource = useCallback(
-    async (source: SavedWebsiteSource) => {
+    async (source: SavedWebsiteSource, options?: { background?: boolean }) => {
+      const isBackground = Boolean(options?.background);
       stopFlagRef.current = false;
       abortRef.current = new AbortController();
       const signal = abortRef.current.signal;
+      lastAutoCheckMapRef.current[source.id] = Date.now();
 
       setSavedSources((prev) =>
         prev.map((s) => (s.id === source.id ? { ...s, status: 'syncing', errorMessage: undefined } : s))
@@ -521,7 +623,9 @@ export default function App() {
         sourceId: source.id,
         sourceName: source.name,
         step: 1,
-        stage: '1/3 Finding categories & playlists',
+        stage: isBackground
+          ? 'Checking for latest updates & episodes'
+          : '1/3 Finding categories & playlists',
         pagesCrawled: 0,
         categoriesFound: 0,
         loadedCategories: 0,
@@ -542,7 +646,8 @@ export default function App() {
             deepCrawl: true,
             mp4Only: !isNativeAndroidApp(),
             includeCatalog: true,
-            maxPagesInBatch: 6,
+            maxPagesInBatch: isBackground ? 4 : 6,
+            timeoutMs: getEffectiveScraperTimeoutMs(activeScraperConfigRef.current),
             userAgent: routing.userAgent,
             dohProvider: routing.dohProvider,
             proxyUrl: routing.proxyUrl,
@@ -550,13 +655,16 @@ export default function App() {
           signal
         );
 
-        const initialItems = filterVideoOnlyItems(
-          (Array.isArray(data.items) ? data.items : []).map((i: MediaItem) => ({
-            ...i,
-            playLinkAttached: i.sourceKind !== 'catalog',
-            sourceId: source.id,
-            sourceName: source.name,
-          }))
+        const initialItems = applyCategoryRulesToItems(
+          filterVideoOnlyItems(
+            (Array.isArray(data.items) ? data.items : []).map((i: MediaItem) => ({
+              ...i,
+              playLinkAttached: i.sourceKind !== 'catalog',
+              sourceId: source.id,
+              sourceName: source.name,
+            }))
+          ),
+          activeScraperConfigRef.current
         );
 
         if (initialItems.length > 0) {
@@ -602,6 +710,7 @@ export default function App() {
                 mp4Only: !isNativeAndroidApp(),
                 includeCatalog: true,
                 maxPagesInBatch: 1,
+                timeoutMs: getEffectiveScraperTimeoutMs(activeScraperConfigRef.current),
                 userAgent: routing.userAgent,
                 dohProvider: routing.dohProvider,
                 proxyUrl: routing.proxyUrl,
@@ -617,13 +726,16 @@ export default function App() {
             if (Array.isArray(hubData.siteCategories)) {
               discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(hubData.siteCategories));
             }
-            const hubItems = filterVideoOnlyItems(
-              (Array.isArray(hubData.items) ? hubData.items : []).map((i: MediaItem) => ({
-                ...i,
-                playLinkAttached: i.sourceKind !== 'catalog',
-                sourceId: source.id,
-                sourceName: source.name,
-              }))
+            const hubItems = applyCategoryRulesToItems(
+              filterVideoOnlyItems(
+                (Array.isArray(hubData.items) ? hubData.items : []).map((i: MediaItem) => ({
+                  ...i,
+                  playLinkAttached: i.sourceKind !== 'catalog',
+                  sourceId: source.id,
+                  sourceName: source.name,
+                }))
+              ),
+              activeScraperConfigRef.current
             );
             if (hubItems.length > 0) {
               sourceLibrary = dedupeVideoItems(sourceLibrary, hubItems);
@@ -641,10 +753,11 @@ export default function App() {
         }
 
         // STAGE 2: Scan pages & collect video titles, thumbnails, and video previews inside each category
-        const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, 24);
+        const catsToLoad = planCategoryUrlsToAutoLoad(discoveredCats, visitedUrls, isBackground ? 12 : 24);
 
         for (let i = 0; i < catsToLoad.length; i++) {
           if (stopFlagRef.current) break;
+          if (isBackground && activeMediaRef.current) break;
           const cat = catsToLoad[i];
           const libStats = computeLibraryStats(sourceLibrary);
 
@@ -652,7 +765,7 @@ export default function App() {
             sourceId: source.id,
             sourceName: source.name,
             step: 2,
-            stage: `2/3 Scanning pages & video titles (${i + 1}/${catsToLoad.length}): ${cat.name}`,
+            stage: `${isBackground ? 'Auto-updating' : '2/3 Scanning pages & video titles'} (${i + 1}/${catsToLoad.length}): ${cat.name}`,
             pagesCrawled: pagesCrawledCount,
             categoriesFound: discoveredCats.length,
             loadedCategories: i,
@@ -673,7 +786,8 @@ export default function App() {
                 categoryPagesOnly: true,
                 mp4Only: !isNativeAndroidApp(),
                 includeCatalog: true,
-                maxPagesInBatch: 3,
+                maxPagesInBatch: isBackground ? 2 : 3,
+                timeoutMs: getEffectiveScraperTimeoutMs(activeScraperConfigRef.current),
                 userAgent: catRouting.userAgent,
                 dohProvider: catRouting.dohProvider,
                 proxyUrl: catRouting.proxyUrl,
@@ -692,15 +806,18 @@ export default function App() {
               discoveredCats = mergeDiscoveredCategories(discoveredCats, mapCats(catData.siteCategories));
             }
 
-            const catItems = filterVideoOnlyItems(
-              (Array.isArray(catData.items) ? catData.items : []).map((item: MediaItem) => ({
-                ...item,
-                playLinkAttached: item.sourceKind !== 'catalog',
-                siteCategory: item.siteCategory || cat.name,
-                siteCategoryUrl: item.siteCategoryUrl || cat.url,
-                sourceId: source.id,
-                sourceName: source.name,
-              }))
+            const catItems = applyCategoryRulesToItems(
+              filterVideoOnlyItems(
+                (Array.isArray(catData.items) ? catData.items : []).map((item: MediaItem) => ({
+                  ...item,
+                  playLinkAttached: item.sourceKind !== 'catalog',
+                  siteCategory: item.siteCategory || cat.name,
+                  siteCategoryUrl: item.siteCategoryUrl || cat.url,
+                  sourceId: source.id,
+                  sourceName: source.name,
+                }))
+              ),
+              activeScraperConfigRef.current
             );
 
             if (catItems.length > 0) {
@@ -723,8 +840,17 @@ export default function App() {
         }
 
         // STAGE 3: Find & attach playable video links onto the collected library items
-        if (!stopFlagRef.current) {
-          sourceLibrary = await runStage3AttachLinks(source, sourceLibrary, discoveredCats.length, pagesCrawledCount, signal);
+        if (!stopFlagRef.current && !(isBackground && activeMediaRef.current)) {
+          sourceLibrary = await runStage3AttachLinks(
+            source,
+            sourceLibrary,
+            discoveredCats.length,
+            pagesCrawledCount,
+            signal,
+            false,
+            isBackground ? 35 : 80,
+            isBackground
+          );
         }
 
         const finalStats = computeLibraryStats(sourceLibrary);
@@ -735,8 +861,8 @@ export default function App() {
                   ...s,
                   status: 'ready',
                   lastSyncedAt: new Date().toISOString(),
-                  pagesScanned: pagesCrawledCount,
-                  categoryCount: discoveredCats.length,
+                  pagesScanned: Math.max(s.pagesScanned ?? 0, pagesCrawledCount),
+                  categoryCount: Math.max(s.categoryCount, discoveredCats.length),
                   videoCount: finalStats.totalTitles,
                   thumbnailCount: finalStats.withThumbnails,
                   previewCount: finalStats.withPreviews,
@@ -755,8 +881,24 @@ export default function App() {
                 ? {
                     ...s,
                     status: 'ready',
-                    pagesScanned: pagesCrawledCount,
-                    categoryCount: discoveredCats.length,
+                    pagesScanned: Math.max(s.pagesScanned ?? 0, pagesCrawledCount),
+                    categoryCount: Math.max(s.categoryCount, discoveredCats.length),
+                    videoCount: partialStats.totalTitles,
+                    thumbnailCount: partialStats.withThumbnails,
+                    previewCount: partialStats.withPreviews,
+                    attachedLinkCount: partialStats.playLinksAttached,
+                  }
+                : s
+            )
+          );
+        } else if (isBackground && partialStats.totalTitles > 0) {
+          // Keep existing ready library intact on transient background network errors
+          setSavedSources((prev) =>
+            prev.map((s) =>
+              s.id === source.id
+                ? {
+                    ...s,
+                    status: 'ready',
                     videoCount: partialStats.totalTitles,
                     thumbnailCount: partialStats.withThumbnails,
                     previewCount: partialStats.withPreviews,
@@ -767,7 +909,9 @@ export default function App() {
           );
         } else {
           const message = err instanceof Error ? err.message : 'Unable to sync website.';
-          setEmptyFormError(message);
+          if (!isBackground) {
+            setEmptyFormError(message);
+          }
           setSavedSources((prev) =>
             prev.map((s) => (s.id === source.id ? { ...s, status: 'error', errorMessage: message } : s))
           );
@@ -779,6 +923,81 @@ export default function App() {
     },
     [runStage3AttachLinks]
   );
+
+  // Automatic Background Update Scheduler for Linked Websites:
+  // Checks stale or unsynced saved sites after startup/unlock, on tab refocus, and periodically every 60s.
+  const checkAndAutoUpdateSources = useCallback(async () => {
+    if (autoSyncRunningRef.current) return;
+    const canRun = shouldRunBackgroundAutoUpdate({
+      autoUpdateEnabled: autoUpdateEnabledRef.current,
+      isUnlocked,
+      isSyncing: Boolean(syncProgressRef.current),
+      isPlayingVideo: Boolean(activeMediaRef.current),
+      documentHidden: typeof document !== 'undefined' ? document.hidden : false,
+      sourceCount: savedSourcesRef.current.length,
+    });
+    if (!canRun) return;
+
+    const dueSources = findSourcesDueForAutoUpdate(
+      savedSourcesRef.current,
+      Date.now(),
+      DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+      lastAutoCheckMapRef.current
+    );
+    if (dueSources.length === 0) return;
+
+    autoSyncRunningRef.current = true;
+    try {
+      for (const src of dueSources) {
+        if (
+          stopFlagRef.current ||
+          !autoUpdateEnabledRef.current ||
+          Boolean(activeMediaRef.current) ||
+          (typeof document !== 'undefined' && document.hidden)
+        ) {
+          break;
+        }
+        await syncSingleSource(src, { background: true });
+      }
+    } finally {
+      autoSyncRunningRef.current = false;
+    }
+  }, [isUnlocked, syncSingleSource]);
+
+  useEffect(() => {
+    if (!isUnlocked || !autoUpdateEnabled || savedSources.length === 0) return;
+    const startupTimer = setTimeout(() => {
+      void checkAndAutoUpdateSources();
+    }, 1500);
+
+    const periodicTimer = setInterval(() => {
+      void checkAndAutoUpdateSources();
+    }, 60_000);
+
+    const onVisibilityOrOnline = () => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        setTimeout(() => void checkAndAutoUpdateSources(), 500);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityOrOnline);
+    window.addEventListener('online', onVisibilityOrOnline);
+
+    return () => {
+      clearTimeout(startupTimer);
+      clearInterval(periodicTimer);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+      window.removeEventListener('online', onVisibilityOrOnline);
+    };
+  }, [isUnlocked, autoUpdateEnabled, savedSources.length, checkAndAutoUpdateSources]);
+
+  // If background sync was waiting while the user watched a video, run due check once the player closes
+  useEffect(() => {
+    if (activeMediaForPlayer === null && isUnlocked && autoUpdateEnabled && savedSources.length > 0) {
+      const t = setTimeout(() => void checkAndAutoUpdateSources(), 1200);
+      return () => clearTimeout(t);
+    }
+  }, [activeMediaForPlayer, isUnlocked, autoUpdateEnabled, savedSources.length, checkAndAutoUpdateSources]);
 
   const handleAttachLinksForSource = useCallback(
     async (source: SavedWebsiteSource) => {
@@ -797,7 +1016,8 @@ export default function App() {
           sourceLibrary,
           source.categoryCount,
           source.pagesScanned ?? 0,
-          signal
+          signal,
+          true
         );
         const finalStats = computeLibraryStats(sourceLibrary);
         setSavedSources((prev) =>
@@ -842,6 +1062,22 @@ export default function App() {
     [syncSingleSource]
   );
 
+  const handleAddDiscoveredGitHubSource = useCallback(
+    (rawUrl: string, customName?: string): { ok: boolean; error?: string } => {
+      const normalized = normalizeSourceUrl(rawUrl);
+      if (!normalized.valid) {
+        return { ok: false, error: normalized.error };
+      }
+      const check = canAddSource(savedSourcesRef.current, normalized.url, normalized.hostname);
+      if (!check.allowed) {
+        return { ok: false, error: check.reason };
+      }
+      void handleAddAndSyncSource(normalized.url, normalized.hostname, customName);
+      return { ok: true };
+    },
+    [handleAddAndSyncSource]
+  );
+
   const handleSyncAll = useCallback(async () => {
     for (const source of savedSources) {
       if (stopFlagRef.current) break;
@@ -857,12 +1093,89 @@ export default function App() {
     setActiveSourceFilter((prev) => (prev === sourceId ? 'all' : prev));
   }, []);
 
+  const handleLoadGitHubUrl = useCallback(
+    async (rawUrl: string) => {
+      setEmptyFormError(null);
+      let repoLabel = 'GitHub';
+      try {
+        const parsed = new URL(rawUrl);
+        const segs = parsed.pathname.split('/').filter(Boolean);
+        repoLabel = segs.length >= 2 ? `${segs[0]}/${segs[1].replace(/\.git$/i, '')}` : parsed.hostname;
+      } catch {
+        repoLabel = 'GitHub';
+      }
+
+      setSyncProgress({
+        sourceId: 'github-auto',
+        sourceName: repoLabel,
+        step: 1,
+        stage: `Scanning GitHub repo ${repoLabel}...`,
+        pagesCrawled: 0,
+        categoriesFound: 0,
+        loadedCategories: 0,
+        totalCategories: 1,
+        videosFound: 0,
+        thumbnailsFound: 0,
+        previewsFound: 0,
+        linksAttached: 0,
+        linksTotal: 0,
+      });
+
+      try {
+        const res = await fetch(apiUrl('/api/github-repo/analyze'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ githubUrl: rawUrl }),
+        });
+        const data = await safeParseJsonResponse<GitHubRepoAnalysisResult>(res);
+
+        if (!res.ok || !data || !data.success) {
+          setEmptyFormError(
+            data?.error || 'Could not load this GitHub link. Make sure the repository is public and valid.'
+          );
+          return;
+        }
+
+        if (data.appliedConfig) {
+          handleApplyScraperConfig(data.appliedConfig);
+        }
+
+        if (Array.isArray(data.mediaItems) && data.mediaItems.length > 0) {
+          const label = data.selectedPlaylistPath
+            ? `${data.repo?.fullName || repoLabel} · ${
+                data.selectedPlaylistPath.split('/').pop()?.replace(/\.(?:m3u8?|json)$/i, '') || ''
+              }`
+            : data.repo?.fullName || repoLabel;
+          handleImportGitHubMediaItems(data.mediaItems, label);
+          setCurrentTab('home');
+          return;
+        }
+
+        // No direct playable streams found (e.g. app-source repo like NetPrime or playlist picker) -> open report immediately
+        setPendingGitHubAnalysis(data);
+        setIsGitHubConfigOpen(true);
+      } catch (err: unknown) {
+        setEmptyFormError(
+          err instanceof Error ? err.message : 'Network error while loading GitHub link.'
+        );
+      } finally {
+        setSyncProgress(null);
+      }
+    },
+    [handleApplyScraperConfig, handleImportGitHubMediaItems]
+  );
+
   const handleEmptyQuickAdd = (e: React.FormEvent) => {
     e.preventDefault();
     setEmptyFormError(null);
     const normalized = normalizeSourceUrl(emptyUrlInput);
     if (!normalized.valid) {
       setEmptyFormError(normalized.error);
+      return;
+    }
+    if (isGitHubStreamingUrl(normalized.url)) {
+      setEmptyUrlInput('');
+      void handleLoadGitHubUrl(normalized.url);
       return;
     }
     const existingErrored = savedSources.find(
@@ -932,6 +1245,7 @@ export default function App() {
         item.sourceKind === 'catalog' ||
         item.format === 'page' ||
         item.verificationStatus === 'html-page' ||
+        item.verificationStatus === 'blocked' ||
         (item.sourceKind === 'download' &&
           item.verificationStatus === 'unchecked' &&
           !/\.(?:mp4|m4v|webm|mov|m3u8|mpd|mp3|m4a)(?:[?#&]|$)/i.test(item.streamUrl));
@@ -1019,19 +1333,49 @@ export default function App() {
       : activeVideos;
   }, [activeVideos, searchQuery]);
 
-  const { seriesGroups: seriesLibraryGroups } = useMemo(
-    () => groupSeriesAndEpisodes(activeVideos),
-    [activeVideos]
-  );
-
   const categoryShelves = useMemo(
     () => buildCategoryShelves(siteCategories, mediaList, activeSourceFilter, searchQuery),
     [siteCategories, mediaList, activeSourceFilter, searchQuery]
   );
 
+  const homeHubFacets = useMemo(() => extractCategoryFacets(categoryShelves), [categoryShelves]);
+
+  useEffect(() => {
+    if (activeHubFilter !== 'all' && !homeHubFacets.hubs.some((h) => h.id === activeHubFilter)) {
+      setActiveHubFilter('all');
+    }
+  }, [homeHubFacets.hubs, activeHubFilter]);
+
+  const homeCategoryShelves = useMemo(
+    () =>
+      activeHubFilter === 'all'
+        ? categoryShelves
+        : filterCategoryShelves(categoryShelves, { hub: activeHubFilter }),
+    [categoryShelves, activeHubFilter]
+  );
+
+  const homeSourceGroups = useMemo(
+    () => groupShelvesBySource(savedSources, homeCategoryShelves),
+    [savedSources, homeCategoryShelves]
+  );
+
   const sourceGroups = useMemo(
     () => groupShelvesBySource(savedSources, categoryShelves),
     [savedSources, categoryShelves]
+  );
+
+  const homeFilteredVideos = useMemo(() => {
+    if (activeHubFilter === 'all') return activeVideos;
+    const allowedIds = new Set<string>();
+    for (const shelf of homeCategoryShelves) {
+      for (const item of shelf.items) allowedIds.add(item.id);
+    }
+    return activeVideos.filter((item) => allowedIds.has(item.id));
+  }, [activeVideos, activeHubFilter, homeCategoryShelves]);
+
+  const { seriesGroups: homeSeriesGroups } = useMemo(
+    () => groupSeriesAndEpisodes(homeFilteredVideos),
+    [homeFilteredVideos]
   );
 
   // Pick spotlight items that actually have thumbnails first for a richer Prime/Hotstar hero
@@ -1284,8 +1628,8 @@ export default function App() {
                             setEmptyUrlInput(e.target.value);
                             if (emptyFormError) setEmptyFormError(null);
                           }}
-                          placeholder="Paste website link (e.g. https://example.com)"
-                          aria-label="Website URL to save"
+                          placeholder="Paste website or GitHub streaming link"
+                          aria-label="Website or GitHub streaming URL"
                           disabled={Boolean(syncProgress)}
                           className="w-full sm:flex-1 h-12 shrink-0 px-4 rounded-lg bg-[#0d1422]/90 border border-white/15 focus:border-[#1d7bf5] text-sm text-white placeholder:text-slate-400 focus:outline-none backdrop-blur-md"
                         />
@@ -1309,12 +1653,23 @@ export default function App() {
                       )}
                     </form>
 
-                    <div className="flex items-center gap-5 pt-1 text-xs sm:text-sm text-slate-300">
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs sm:text-sm text-slate-300">
                       <span>Up to 3 websites</span>
                       <span aria-hidden="true" className="text-slate-600">·</span>
                       <span>Auto-loads all categories</span>
                       <span aria-hidden="true" className="text-slate-600">·</span>
                       <span>Video only</span>
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsGitHubConfigOpen(true)}
+                        className="inline-flex items-center gap-2 h-10 px-4 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/15 text-xs sm:text-sm font-medium text-white backdrop-blur-md transition-colors cursor-pointer"
+                      >
+                        <Github className="w-4 h-4 text-[#6db5ff]" />
+                        <span>Browse Free GitHub Streams</span>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1387,11 +1742,59 @@ export default function App() {
                   </div>
                 )}
 
+                {/* Hotstar-style Content Hub Filter Strip (TV Shows, Movies, Sports, Specials, etc.) */}
+                {homeHubFacets.hubs.length > 1 && (
+                  <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 pt-2">
+                    <div
+                      className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1"
+                      role="tablist"
+                      aria-label="Filter home rows by content hub"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeHubFilter === 'all'}
+                        onClick={() => {
+                          setActivePreviewId(null);
+                          setActiveHubFilter('all');
+                        }}
+                        className={`h-8 px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          activeHubFilter === 'all'
+                            ? 'bg-white/15 text-white border border-white/25'
+                            : 'bg-[#0e1626] text-slate-300 border border-white/[0.06] hover:bg-[#162138] hover:text-white'
+                        }`}
+                      >
+                        All Hubs
+                      </button>
+                      {homeHubFacets.hubs.map((hub) => (
+                        <button
+                          key={hub.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeHubFilter === hub.id}
+                          onClick={() => {
+                            setActivePreviewId(null);
+                            setActiveHubFilter(hub.id);
+                          }}
+                          className={`h-8 px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            activeHubFilter === hub.id
+                              ? 'bg-[#1d7bf5]/25 text-[#93cbff] border border-[#1d7bf5]/60'
+                              : 'bg-[#0e1626] text-slate-300 border border-white/[0.06] hover:bg-[#162138] hover:text-white'
+                          }`}
+                        >
+                          {hub.label}
+                          <span className="ml-1.5 opacity-70 tabular-nums">{hub.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Continue / Latest Videos Row */}
                 <MediaCarousel
                   rowKey="latest-videos"
                   title="Latest Videos"
-                  items={activeVideos.slice(0, 14)}
+                  items={homeFilteredVideos.slice(0, 14)}
                   onPlay={handlePlayMedia}
                   watchlistIds={watchlistIds}
                   onToggleWatchlist={handleToggleWatchlist}
@@ -1400,9 +1803,9 @@ export default function App() {
                 />
 
                 {/* Naturally Ordered Multi-Episode Series Rows */}
-                {seriesLibraryGroups.length > 0 && (
+                {homeSeriesGroups.length > 0 && (
                   <SeriesOrganizerSection
-                    groups={seriesLibraryGroups}
+                    groups={homeSeriesGroups}
                     onPlay={handlePlayMedia}
                     watchlistIds={watchlistIds}
                     onToggleWatchlist={handleToggleWatchlist}
@@ -1412,7 +1815,7 @@ export default function App() {
                 )}
 
                 {/* Strictly Separated Website Sections — Each Saved Website Keeps Its Own Category Rows */}
-                {sourceGroups.map((group, groupIdx) => (
+                {homeSourceGroups.map((group, groupIdx) => (
                   <section
                     key={group.sourceId}
                     aria-label={`${group.sourceName} categories`}
@@ -1559,6 +1962,34 @@ export default function App() {
         }
         onClearSavedData={handleClearSavedData}
         onPlayDirectStream={handlePlayDirectStream}
+        autoUpdateEnabled={autoUpdateEnabled}
+        onToggleAutoUpdate={handleToggleAutoUpdate}
+        activeScraperConfig={activeScraperConfig}
+        onOpenGitHubConfig={() => {
+          setIsSourcesOpen(false);
+          setIsGitHubConfigOpen(true);
+        }}
+        onLoadGitHubUrl={(url) => {
+          void handleLoadGitHubUrl(url);
+        }}
+      />
+
+      {/* GitHub Free Streaming Hub Modal */}
+      <GitHubConfigModal
+        isOpen={isGitHubConfigOpen}
+        onClose={() => setIsGitHubConfigOpen(false)}
+        activeConfig={activeScraperConfig}
+        onApplyConfig={handleApplyScraperConfig}
+        onResetConfig={handleResetScraperConfig}
+        onImportMediaItems={handleImportGitHubMediaItems}
+        onClearGitHubStreams={handleClearGitHubStreams}
+        githubStreamCount={mediaList.filter((m) => m.sourceId?.startsWith('github:')).length}
+        onPlayStream={handlePlayMedia}
+        onAddDiscoveredSource={handleAddDiscoveredGitHubSource}
+        savedSourceCount={savedSources.length}
+        maxSources={MAX_SAVED_SOURCES}
+        initialAnalysis={pendingGitHubAnalysis}
+        onClearInitialAnalysis={() => setPendingGitHubAnalysis(null)}
       />
 
       {/* VPN & Privacy Routing Settings Modal */}

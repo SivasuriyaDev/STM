@@ -12,6 +12,12 @@ import {
   saveStoredAutoRotate,
   loadStoredVideoFit,
   saveStoredVideoFit,
+  shouldHoldControlsOpen,
+  shouldKeepPlayerControlsVisible,
+  resolveStageTapShowControls,
+  resolveMuteToggleState,
+  computeSeekTimeFromRatio,
+  computeSkipTargetTime,
 } from '../utils/playerOptions.ts';
 import { MediaItem } from '../types/index.ts';
 
@@ -139,3 +145,89 @@ test('auto-rotate and video fit storage helpers persist values and fall back saf
     });
   }
 });
+
+test('shouldHoldControlsOpen and shouldKeepPlayerControlsVisible keep controls accessible while hovering, seeking, or viewing drawers', () => {
+  assert.equal(
+    shouldHoldControlsOpen({
+      isPlaying: true,
+      showSettingsMenu: false,
+      showQueue: false,
+      showDrmPanel: false,
+      isSeeking: false,
+      isControlBarHovered: false,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldHoldControlsOpen({
+      isPlaying: true,
+      showSettingsMenu: false,
+      showQueue: true,
+      showDrmPanel: false,
+      isSeeking: false,
+      isControlBarHovered: false,
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldKeepPlayerControlsVisible({
+      showControls: false,
+      isPlaying: true,
+      playbackStatus: 'ready',
+      showSettingsMenu: false,
+      showQueue: false,
+      showDrmPanel: false,
+      isSeeking: true,
+      isControlBarHovered: false,
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldKeepPlayerControlsVisible({
+      showControls: false,
+      isPlaying: true,
+      playbackStatus: 'ready',
+      showSettingsMenu: false,
+      showQueue: false,
+      showDrmPanel: false,
+      isSeeking: false,
+      isControlBarHovered: true,
+    }),
+    true
+  );
+});
+
+test('resolveStageTapShowControls prevents synthetic pointermove from cancelling tap-to-reveal controls', () => {
+  assert.equal(
+    resolveStageTapShowControls({ controlsVisibleBeforeTap: false, revealedByHoverJustNow: false }),
+    true
+  );
+  assert.equal(
+    resolveStageTapShowControls({ controlsVisibleBeforeTap: true, revealedByHoverJustNow: true }),
+    true
+  );
+  assert.equal(
+    resolveStageTapShowControls({ controlsVisibleBeforeTap: true, revealedByHoverJustNow: false }),
+    false
+  );
+});
+
+test('resolveMuteToggleState restores non-zero volume on unmute and safe seek helpers clamp durations', () => {
+  assert.deepEqual(resolveMuteToggleState(false, 0.7, 0.7), { nextMuted: true, nextVolume: 0.7 });
+  assert.deepEqual(resolveMuteToggleState(true, 0, 0.65), { nextMuted: false, nextVolume: 0.65 });
+  assert.deepEqual(resolveMuteToggleState(true, 0, 0), { nextMuted: false, nextVolume: 0.8 });
+
+  assert.equal(computeSeekTimeFromRatio(0.5, 120), 60);
+  assert.equal(computeSeekTimeFromRatio(1.5, 120), 120);
+  assert.equal(computeSeekTimeFromRatio(-0.2, 120), 0);
+  assert.equal(computeSeekTimeFromRatio(0.5, Infinity, 200), 100);
+  assert.equal(computeSeekTimeFromRatio(0.5, NaN, 0), null);
+
+  assert.equal(computeSkipTargetTime(15, -10, 120), 5);
+  assert.equal(computeSkipTargetTime(5, -10, 120), 0);
+  assert.equal(computeSkipTargetTime(115, 10, 120), 120);
+});
+

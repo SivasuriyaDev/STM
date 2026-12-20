@@ -16,8 +16,9 @@ import {
   Play,
   ChevronDown,
   ChevronUp,
+  Github,
 } from 'lucide-react';
-import { DrmSystemType, MediaItem, SavedWebsiteSource, SyncProgressState } from '../types/index.ts';
+import { DrmSystemType, MediaItem, SavedWebsiteSource, ScraperConfig, SyncProgressState } from '../types/index.ts';
 import { getSafeMediaUrl } from '../utils/safeUrl.ts';
 import { isHlsStreamUrl } from '../utils/playbackRecovery.ts';
 import { isDashStreamUrl, parseClearKeyInput, sanitizeDrmConfig } from '../utils/drmSupport.ts';
@@ -26,6 +27,9 @@ import {
   normalizeSourceUrl,
   canAddSource,
   computeLibraryStats,
+  formatRelativeSyncTime,
+  isRetryableMediaLink,
+  isGitHubStreamingUrl,
 } from '../utils/sourceManager.ts';
 
 export type { SyncProgressState };
@@ -50,6 +54,11 @@ interface SourcesDrawerModalProps {
   hasSavedData?: boolean;
   onClearSavedData?: () => void;
   onPlayDirectStream?: (item: MediaItem) => void;
+  autoUpdateEnabled?: boolean;
+  onToggleAutoUpdate?: () => void;
+  activeScraperConfig?: ScraperConfig | null;
+  onOpenGitHubConfig?: () => void;
+  onLoadGitHubUrl?: (url: string) => void;
 }
 
 function getProgressPercent(progress: SyncProgressState): number {
@@ -82,6 +91,11 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
   hasSavedData = false,
   onClearSavedData,
   onPlayDirectStream,
+  autoUpdateEnabled = true,
+  onToggleAutoUpdate,
+  activeScraperConfig = null,
+  onOpenGitHubConfig,
+  onLoadGitHubUrl,
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [labelInput, setLabelInput] = useState('');
@@ -110,6 +124,13 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
     const normalized = normalizeSourceUrl(urlInput);
     if (!normalized.valid) {
       setFormError(normalized.error);
+      return;
+    }
+    if (isGitHubStreamingUrl(normalized.url) && onLoadGitHubUrl) {
+      setUrlInput('');
+      setLabelInput('');
+      onClose();
+      onLoadGitHubUrl(normalized.url);
       return;
     }
     const check = canAddSource(sources, normalized.url, normalized.hostname);
@@ -360,8 +381,9 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                           <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         )}
                       </div>
-                      <p className="text-xs text-slate-400 truncate mt-0.5">
+                      <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
                         {source.hostname}
+                        {source.lastSyncedAt ? ` · Updated ${formatRelativeSyncTime(source.lastSyncedAt)}` : ''}
                       </p>
                       <p className="text-[11px] text-slate-300 mt-1 leading-relaxed tabular-nums">
                         {source.categoryCount} {source.categoryCount === 1 ? 'category' : 'categories'} ·{' '}
@@ -386,12 +408,13 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     {onAttachSourceLinks &&
                       (liveStats.catalogPending > 0 ||
+                        libraryItems.some((m) => m.sourceId === source.id && isRetryableMediaLink(m)) ||
                         (liveStats.totalTitles > 0 && liveStats.withThumbnails < liveStats.totalTitles)) && (
                       <button
                         type="button"
                         onClick={() => onAttachSourceLinks(source)}
                         disabled={isBusy}
-                        title={`Sync play links & thumbnails (${liveStats.catalogPending} links pending)`}
+                        title={`Find & attach play links across redirects (${liveStats.catalogPending} pending)`}
                         aria-label={`Attach play links for ${source.name}`}
                         className="h-9 px-2.5 rounded-lg bg-[#1d7bf5]/20 hover:bg-[#1d7bf5]/35 text-[#7ec2ff] text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                       >
@@ -425,6 +448,34 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
             })}
           </div>
 
+          {/* Automatic Background Update Control */}
+          {onToggleAutoUpdate && (
+            <div className="px-4 py-3 rounded-xl bg-[#111a2b] border border-white/[0.08] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-white">
+                  Auto-update linked websites
+                </p>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Automatically checks saved sites on open &amp; every 15 minutes for new videos and episodes
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoUpdateEnabled}
+                aria-label="Toggle auto-update for linked websites"
+                onClick={onToggleAutoUpdate}
+                className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                  autoUpdateEnabled
+                    ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
+                    : 'bg-white/[0.06] border border-white/10 text-slate-300'
+                }`}
+              >
+                {autoUpdateEnabled ? 'Auto On' : 'Off'}
+              </button>
+            </div>
+          )}
+
           {/* Add New Website Form */}
           {canAddMore && (
             <form onSubmit={handleSubmit} className="pt-2 space-y-3 border-t border-white/[0.08]">
@@ -440,8 +491,8 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                     setUrlInput(e.target.value);
                     if (formError) setFormError(null);
                   }}
-                  placeholder="https://example.com"
-                  aria-label="Website URL"
+                  placeholder="https://example.com or github.com/owner/repo"
+                  aria-label="Website or GitHub streaming URL"
                   className="w-full h-11 px-3.5 rounded-lg bg-[#070b14] border border-white/15 focus:border-[#1d7bf5] text-sm text-white placeholder:text-slate-500 focus:outline-none transition-colors"
                 />
                 <div className="flex flex-col sm:flex-row gap-2.5">
@@ -471,6 +522,42 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
                 </p>
               )}
             </form>
+          )}
+
+          {/* Import GitHub Config Quick Row */}
+          {onOpenGitHubConfig && (
+            <div className="pt-3 border-t border-white/[0.08]">
+              <button
+                type="button"
+                onClick={onOpenGitHubConfig}
+                className="w-full px-4 py-3 rounded-xl bg-[#111a2b] hover:bg-[#17233a] border border-white/[0.08] flex items-center justify-between gap-3 transition-colors cursor-pointer text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-[#1d7bf5]/15 text-[#6db5ff] flex items-center justify-center shrink-0">
+                    <Github className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                      GitHub Free Streaming Hub
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                      {activeScraperConfig
+                        ? `Active: ${activeScraperConfig.name} (v${activeScraperConfig.version})`
+                        : 'Browse free open-source streaming repos or paste any GitHub link'}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 whitespace-nowrap ${
+                    activeScraperConfig
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-white/[0.08] text-slate-200'
+                  }`}
+                >
+                  {activeScraperConfig ? 'Active' : 'Open'}
+                </span>
+              </button>
+            </div>
           )}
 
           {/* Direct Stream / DRM Link Launcher */}
@@ -660,6 +747,18 @@ export const SourcesDrawerModal: React.FC<SourcesDrawerModalProps> = ({
               >
                 <Shield className="w-3.5 h-3.5" />
                 {vpnEnabled ? 'VPN On' : 'VPN'}
+              </button>
+            )}
+            {onOpenGitHubConfig && (
+              <button
+                type="button"
+                onClick={onOpenGitHubConfig}
+                className={`text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  activeScraperConfig ? 'text-emerald-400 hover:text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Github className="w-3.5 h-3.5" />
+                {activeScraperConfig ? 'GitHub On' : 'GitHub'}
               </button>
             )}
             {onOpenAppLock && (

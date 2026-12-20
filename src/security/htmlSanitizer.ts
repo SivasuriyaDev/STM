@@ -2,6 +2,7 @@ import { MediaItem, MediaCategory, SiteCategory, DrmConfig } from '../types/inde
 import { categorizeMedia } from '../services/mediaCategorizer.ts';
 import { extractDrmHintsFromText, sanitizeDrmConfig } from '../utils/drmSupport.ts';
 import { parseEpisodeMetadata } from '../utils/episodeOrganizer.ts';
+import { stripTrackingQueryParams } from '../utils/safeUrl.ts';
 
 export interface ExtractedMediaRaw {
   streamUrl: string;
@@ -279,7 +280,7 @@ function extractCardPreviewVideoUrl(
 
 const NON_HTML_EXT_RE = /\.(?:css|js|mjs|cjs|json|xml|rss|atom|png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff|pdf|zip|rar|7z|tar|gz|bz2|xz|woff2?|ttf|eot|otf|exe|dmg|apk|msi|iso|srt|vtt|ass|doc|docx|xls|xlsx|ppt|pptx|txt|csv)(?:[?#]|$)/i;
 const SKIP_PATH_RE = /(?:^|\/)(?:wp-admin|wp-includes|wp-json|xmlrpc\.php|feed|comments|login|logout|signin|signout|signup|register|auth|account|cart|checkout|privacy|terms|cookie|contact|faq|cdn-cgi|mailto:|tel:|javascript:)(?:\/|$|\?)/i;
-const MEDIA_PAGE_HINT_RE = /\b(?:video|videos|watch|movie|movies|film|films|media|download|downloads|dl|get|fetch|file|files|mirror|mirrors|stream|streams|audio|music|track|tracks|song|songs|album|podcast|trailer|trailers|episode|episodes|clip|clips|short|shorts|gallery|details|archive|archives|cinema|series|show|shows|play|player|reel|reels|tv|mv|mp4|mkv|webm|1080p|720p|480p|4k|uhd|full-movie|direct)\b/i;
+const MEDIA_PAGE_HINT_RE = /\b(?:video|videos|watch|movie|movies|film|films|media|download|downloads|dl|get|fetch|file|files|mirror|mirrors|stream|streams|audio|music|track|tracks|song|songs|album|podcast|trailer|trailers|promo|episode|episodes|clip|clips|short|shorts|gallery|details|archive|archives|cinema|series|show|shows|play|player|reel|reels|tv|mv|mp4|mkv|webm|1080p|720p|480p|4k|uhd|full-movie|direct|free5|livetv|before-tv)\b/i;
 const DOWNLOAD_LINK_HINT_RE = /(?:download|direct\s*link|mirror|\bmp4\b|\bmkv\b|\bwebm\b|\bmov\b|\bm3u8\b|\/dl(?:\/|\?|$)|\/download(?:\/|\?|$)|[?&](?:dl|download|file|video|media|get)=)/i;
 const PAGINATION_URL_RE = /(?:[?&](?:page|p|pg|paged|page_?num|page_?no|pno|cur_?page|start|offset|from|pn|show)=\d+|\/(?:page|pages|pg|p)[/-]?\d+(?:\/|\.html?)?(?:$|\?)|\/index[-_]?\d+\.html?(?:$|\?)|[-_]page[-_]?\d+(?:\/|\.html?)?(?:$|\?))/i;
 const PAGINATION_TEXT_RE = /^(?:(?:go\s+to\s+)?page\s*\d+(?:\s*(?:of|\/)\s*\d+)?|pg\.?\s*\d+|\d+\s*(?:of|\/)\s*\d+|(?:next|prev|previous)(?:\s+(?:page|posts|entries|videos|items|playlist|»|›|>))?|(?:older|newer)(?:\s+(?:posts|entries|videos|items|pages?))?|first(?:\s+page)?|last(?:\s+page)?|(?:load|show|view)\s+more(?:\s+(?:videos|items|posts|results))?|more\s+(?:videos|items|posts)|«\s*(?:prev|previous|older)?|(?:next|older|newer|\d+)\s*»|[«»‹›<>→←]+|\d{1,4})$/i;
@@ -290,11 +291,10 @@ const EPISODE_URL_RE = /(?:\/(?:episode|episodes|ep|s\d{1,2}e\d{1,4}|season-\d+|
 const EPISODE_LINK_TEXT_RE = /^(?:(?:episode|ep\.?|part|pt\.?|chapter|ch\.?)\s*#?\s*\d{1,4}|s\d{1,2}\s*[.\-_x:\s]*e\d{1,4}|e\d{1,4})$/i;
 const EPISODE_CONTAINER_RE = /\b(?:episodes?|ep-list|episode-list|episode-grid|seasons?-list|chapter-list|playlist-episodes?)\b/i;
 const EPISODE_BLOCK_OPEN_RE = /<(ul|ol|div|section|nav)\b([^>]*\b(?:episodes?|ep-list|episode-list|episode-grid|seasons?-list|chapter-list|playlist-episodes?)\b[^>]*)>/gi;
-const ARCHIVE_INDEX_ROOT_RE = /^\/(?:categories|category|genres|genre|tags|tag|playlists|playlist|channels|channel|collections|collection|topics|catalog|catalogs|browse|trending|popular|latest|newest|top-rated|most-viewed|most-popular|featured|all-videos|videos|movies|films|shows|series)\/?$/i;
-const TRACKING_PARAMS = new Set([
-  'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
-  'fbclid', 'gclid', 'yclid', 'mc_cid', 'mc_eid', 'ref', 'ref_src',
-]);
+const ARCHIVE_INDEX_ROOT_RE = /^(?:\/[a-z]{2})?\/(?:categories|category|genres|genre|tags|tag|playlists|playlist|channels|channel|collections|collection|topics|catalog|catalogs|browse|explore|trending|popular|latest|newest|top-rated|most-viewed|most-popular|featured|all-videos|videos|movies|films|shows|tv-shows|serials|series|web-series|before-tv|sports|specials|originals|zee5-originals|free|free5|news|live-news|music|studios|networks|languages|kids|anime|shorts|live|live-tv|livetv|global|global\/channels|programs|all-programs|sparks|[a-z0-9-]+-programs)\/?$/i;
+const OTT_DETAIL_PATH_RE = /(?:\/(?:details?|watch|play)\/[^/?#]+|\/0-\d+-[a-z0-9-]+(?:\/|$|\?))/i;
+const CHANNEL_HUB_PATH_RE = /^(?:\/[a-z]{2})?\/(?:[a-z0-9-]+-tv|(?:tv|zee|colors|star|sony|sun|vijay|asianet|etv|gemini|udaya|kalaignar|polimer|jaya|disney|marvel|pixar|hbo|peacock|nat-geo|espn)-[a-z0-9-]+)(?:\/[a-z0-9-]+-(?:serials?|shows?|programs?|episodes?|videos?))?\/?$/i;
+const VOTING_OR_POLL_RE = /(?:[-/](?:voting|vote|poll|polls)\/?$|\bvote\s*now\b)/i;
 
 /**
  * Strips script, style, iframe, object, embed, and dangerous inline handlers/protocols.
@@ -375,11 +375,7 @@ export function normalizeCrawlUrl(rawUrl: string): string | null {
     const u = new URL(rawUrl);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
     u.hash = '';
-    for (const key of Array.from(u.searchParams.keys())) {
-      if (TRACKING_PARAMS.has(key.toLowerCase())) {
-        u.searchParams.delete(key);
-      }
-    }
+    stripTrackingQueryParams(u);
     u.searchParams.sort();
     // Normalize trailing slash on non-root paths
     if (u.pathname.length > 1 && u.pathname.endsWith('/')) {
@@ -544,9 +540,10 @@ export function hasDownloadSymbolOrHint(rawHtmlSnippet = '', text = '', href = '
 
 const SKIP_CATALOG_TEXT_RE = /^(?:home|menu|login|log\s*in|sign\s*in|sign\s*up|register|about|about\s*us|contact|contact\s*us|privacy|privacy\s*policy|terms|dmca|faq|help|support|search|categories|genres|tags|playlists?|channels?|next|prev|previous|more|load\s*more|view\s*all|see\s*all|show\s*all|watch\s*all|explore\s*all|all\s*categories|all\s*videos|page\s*\d+|\d+|skip\s*to\s*content|cookie\s*policy|copyright|rss|feed|sitemap|back|close|share|follow|subscribe)$/i;
 
-const CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|cat|genre|genres|tag|tags|section|sections|browse|collection|collections|language|languages|topic|topics|channel|channels|playlist|playlists|pl|catalog|list|album|albums|video-category|movies-genre|c|g)\/([^/?#]+)/i;
-const CATEGORY_QUERY_KEYS = ['cat', 'category', 'genre', 'playlist', 'list', 'tag', 'channel', 'collection', 'album', 'series', 'type'];
-const CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|cats|cat-list|category|categories|genre|genres|genre-list|playlist|playlists|channel|channels|collections|sidebar|filter|topics|sections|dropdown|sub-menu|browse|pills|tabs)\b/i;
+const CATEGORY_URL_SEGMENT_RE = /\/(?:category|categories|cat|genre|genres|tag|tags|section|sections|browse|explore|collection|collections|language|languages|lang|langs|topic|topics|channel|channels|studio|studios|network|networks|hub|hubs|sport|sports|specials|originals|shows|tv-shows|web-series|before-tv|serials|free|free5|news|music|live-tv|livetv|global|playlist|playlists|pl|catalog|list|album|albums|video-category|movies-genre|c|g)\/([^/?#]+)/i;
+const NON_CATEGORY_SEGMENT_RE = /^(?:details?|watch|play|player|video|videos|episode|episodes|ep|trailer|promo|all)$/i;
+const CATEGORY_QUERY_KEYS = ['cat', 'category', 'genre', 'playlist', 'list', 'tag', 'channel', 'collection', 'album', 'series', 'type', 'lang', 'language', 'hub', 'studio', 'network', 'sport'];
+const CATEGORY_NAV_CLASS_RE = /\b(?:nav|menu|cat|cats|cat-list|category|categories|genre|genres|genre-list|playlist|playlists|channel|channels|studios?|networks?|languages?|hubs?|collections|sidebar|filter|topics|sections|dropdown|sub-menu|browse|explore|pills|tabs|rail|carousel|verticals?|free)\b/i;
 const SKIP_HEADING_SECTION_RE = /^(?:comments?|recent\s+comments?|leave\s+a\s+(?:reply|comment)|archives?|meta|search|share(?:\s+this)?|follow\s*us|subscribe|newsletter|navigation|menu|footer|copyright|tags?|categories|related\s+links?|pages|links|blogroll|calendar|recent\s+posts|about(?:\s+us)?|contact(?:\s+us)?|sponsor(?:ed|s)?|advertisements?|ads?|licensed\s+as|license|credits|posted\s+in|uncategorized|view\s+all|see\s+all|show\s+all)$/i;
 const CATEGORY_PAGINATION_RE = /\b(?:newer|older|previous|prev|next)\s+(?:entries|posts|page|pages|videos|items)\b/i;
 const CARD_CONTAINER_OPEN_RE = /<(article|li|figure|section|tr|div)\b([^>]*)>/gi;
@@ -604,10 +601,11 @@ export function inferCategoryFromUrl(url: string): string | undefined {
   if (!url) return undefined;
   try {
     const parsed = new URL(url);
+    if (OTT_DETAIL_PATH_RE.test(parsed.pathname)) return undefined;
     const match = CATEGORY_URL_SEGMENT_RE.exec(parsed.pathname);
     if (match && match[1]) {
       const decoded = safeDecode(match[1]);
-      if (decoded && !/^\d+$/.test(decoded) && decoded.length >= 2) {
+      if (decoded && !/^\d+$/.test(decoded) && !NON_CATEGORY_SEGMENT_RE.test(decoded) && decoded.length >= 2) {
         const pretty = normalizeCategoryName(toTitleCase(decoded));
         if (pretty) return pretty;
       }
@@ -627,7 +625,11 @@ export function inferCategoryFromUrl(url: string): string | undefined {
 }
 
 function isCategoryOrPlaylistUrl(parsed: URL): boolean {
-  if (CATEGORY_URL_SEGMENT_RE.test(parsed.pathname)) return true;
+  if (OTT_DETAIL_PATH_RE.test(parsed.pathname)) return false;
+  const segMatch = CATEGORY_URL_SEGMENT_RE.exec(parsed.pathname);
+  if (segMatch && segMatch[1] && !NON_CATEGORY_SEGMENT_RE.test(safeDecode(segMatch[1]))) {
+    return true;
+  }
   for (const qKey of CATEGORY_QUERY_KEYS) {
     const val = parsed.searchParams.get(qKey);
     if (val && val.trim().length >= 2 && !/^\d+$/.test(val.trim())) return true;
@@ -713,8 +715,8 @@ export function classifyExtractedLink(
     return 'page-link';
   }
 
-  // 2. Episode Links (e.g. /series/show-name/episode-2 or inside .episode-list) — treat as playable/resolvable video-title
-  if (hasEpisodeSignal && !ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)) {
+  // 2. Episode Links & OTT Detail Pages (e.g. /series/show/episode-2 or /movies/details/slug/0-0-123)
+  if ((hasEpisodeSignal || OTT_DETAIL_PATH_RE.test(parsed.pathname)) && !ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)) {
     return 'video-title';
   }
 
@@ -723,9 +725,15 @@ export function classifyExtractedLink(
     /\b(?:tag|category)\b/.test(relLower) ||
     /\b(?:cat-link|category-link|genre-link|tag-link|playlist-link|channel-link)\b/i.test(attrsAndContainer) ||
     isCategoryOrPlaylistUrl(parsed) ||
-    ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname)
+    ARCHIVE_INDEX_ROOT_RE.test(parsed.pathname) ||
+    (!options.hasCardMedia && CHANNEL_HUB_PATH_RE.test(parsed.pathname))
   ) {
     return 'category-link';
+  }
+
+  // Reject voting/poll pages without video media
+  if (!options.hasCardMedia && VOTING_OR_POLL_RE.test(`${pathAndQuery} ${textClean}`)) {
+    return 'other';
   }
 
   // 4. Direct Play / Download Links (when not an article/card preview link unless explicitly a download action)
@@ -1184,12 +1192,19 @@ export function extractPageVisualMetadata(
       extractMetaContent(sanitized, 'twitter:description'),
     400
   );
-  const title = cleanText(
-    extractMetaContent(sanitized, 'og:title') ||
-      (/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(sanitized)?.[1] || '') ||
-      (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized)?.[1] || ''),
-    160
-  );
+  const ogTitle = cleanText(extractMetaContent(sanitized, 'og:title'), 160);
+  const ogSiteName = cleanText(extractMetaContent(sanitized, 'og:site_name'), 80);
+  const h1Text = cleanText(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(sanitized)?.[1] || '', 160);
+  const docTitleText = cleanText(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(sanitized)?.[1] || '', 160);
+  const ogTitleIsBrandOnly =
+    Boolean(ogTitle) &&
+    ((ogSiteName && ogTitle.toLowerCase() === ogSiteName.toLowerCase()) ||
+      (ogTitle.length <= 18 && !/\s/.test(ogTitle)));
+  const title =
+    (ogTitleIsBrandOnly ? h1Text || docTitleText || ogTitle : '') ||
+    ogTitle ||
+    h1Text ||
+    docTitleText;
   const previewAttrCandidates: Array<string | undefined> = [
     extractMetaContent(sanitized, 'og:video:secure_url'),
     extractMetaContent(sanitized, 'og:video:url'),
@@ -1543,7 +1558,15 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
 
     if (results.length >= maxItems) continue;
 
-    const looksLikeMediaPage = MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
+    const looksLikeMediaPage =
+      MEDIA_PAGE_HINT_RE.test(pathLower) || hasDownloadSymbolOrHint(`<a ${attrs}>${inner}</a>`, title, pathLower);
+    const looksLikeHubOrPoll =
+      !finalThumb &&
+      !finalPreview &&
+      !headingMatch &&
+      !isEpisodeAnchor &&
+      (CHANNEL_HUB_PATH_RE.test(parsed.pathname) || VOTING_OR_POLL_RE.test(`${pathLower} ${title}`));
+    if (looksLikeHubOrPoll) continue;
     if (!finalThumb && !finalPreview && !headingMatch && !looksLikeMediaPage && !isEpisodeAnchor) continue;
 
     const finalRole = classifyExtractedLink(fetchUrl, {
@@ -1561,12 +1584,23 @@ export function extractCatalogContentItems(rawHtml: string, baseUrl: string, max
     if (seenTitles.has(titleKey)) continue;
     seenTitles.add(titleKey);
 
+    let archiveHeadingCategory: string | undefined;
+    try {
+      if (new URL(baseUrl).pathname !== '/' && docH1Title && !/\b(?:episode|ep\.?)\s*\d|\d{2}[-/]\d{2}[-/]\d{4}|\|/i.test(docH1Title)) {
+        const cleanH1Cat = normalizeCategoryName(docH1Title);
+        if (cleanH1Cat && cleanH1Cat.split(/\s+/).length <= 5) {
+          archiveHeadingCategory = cleanH1Cat;
+        }
+      }
+    } catch {}
+
     const siteCategory =
       pageCategory ||
       inferCategoryFromUrl(fetchUrl) ||
       nearestSec?.name ||
+      archiveHeadingCategory ||
       (parsedEp.isEpisode && parsedEp.seriesTitle && parsedEp.seriesTitle !== 'Series' ? parsedEp.seriesTitle : undefined);
-    const siteCategoryUrl = pageCategory ? baseUrl : nearestSec?.url;
+    const siteCategoryUrl = pageCategory ? baseUrl : (nearestSec?.url || (archiveHeadingCategory ? baseUrl : undefined));
 
     const item: ExtractedMediaRaw = {
       streamUrl: fetchUrl,
@@ -1695,7 +1729,23 @@ function extractThumbnailValue(raw: unknown): string | undefined {
   }
   if (typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
-    for (const key of ['url', 'contentUrl', 'thumbnailUrl', 'src', 'image', 'poster']) {
+    for (const key of [
+      'url',
+      'contentUrl',
+      'thumbnailUrl',
+      'src',
+      'image',
+      'poster',
+      'cover_image',
+      'cover',
+      'list_image',
+      'list',
+      'app_cover',
+      'card_image',
+      'portrait',
+      'landscape',
+      'banner_image',
+    ]) {
       if (typeof obj[key] === 'string' && obj[key]) return String(obj[key]).trim();
     }
   }
@@ -1763,62 +1813,243 @@ function extractContextNumber(windowText: string, keys: string[]): number | unde
   return Number.isFinite(num) && num > 0 ? num : undefined;
 }
 
+interface StructuredJsonWalkOptions {
+  includeCatalog?: boolean;
+  baseUrl?: string;
+}
+
+const JSON_STREAM_KEYS = [
+  'streamUrl', 'stream_url', 'videoUrl', 'video_url', 'hlsUrl', 'hls_url', 'hls',
+  'dashUrl', 'dash_url', 'dash', 'm3u8', 'mpd', 'mpdUrl', 'mpd_url', 'contentUrl',
+  'file', 'src', 'source', 'manifestUrl', 'manifest_url', 'playbackUrl', 'playback_url',
+  'freeStreamUrl', 'free_stream_url', 'trailerUrl', 'trailer_url', 'promoUrl', 'promo_url', 'url',
+];
+
+const JSON_NESTED_STREAM_KEYS = ['video_details', 'videoDetails', 'playback', 'stream', 'manifest', 'media'];
+const JSON_DETAIL_URL_KEYS = ['web_url', 'webUrl', 'permalink', 'canonical_url', 'canonicalUrl', 'share_url', 'shareUrl', 'deep_link', 'deepLink', 'slug'];
+const JSON_RAIL_ARRAY_KEYS = ['items', 'assets', 'list', 'shows', 'movies', 'contents', 'videos', 'episodes', 'results'];
+const JSON_SKIP_RAIL_TITLES = /^(?:home|root|page|data|props|response|default|all|main|header|footer|navigation|menu)$/i;
+const JSON_ASSET_VIDEO_SUBTYPE_RE = /^(?:movie|movies|tvshow|tv_show|show|episode|web_series|webseries|original|originals|trailer|promo|clip|video|music|music_video|news|live|live_tv|livetv|sports?|short|shorts|documentary|special)$/i;
+
+function pickFirstString(obj: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const k of keys) {
+    const val = obj[k];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return undefined;
+}
+
+function findDirectStreamInObject(obj: Record<string, unknown>): string {
+  for (const k of JSON_STREAM_KEYS) {
+    const val = obj[k];
+    if (typeof val === 'string') {
+      const candidate = decodeHtmlEntities(val).trim();
+      if (/^(?:https?:\/\/|\/\/|\/)/i.test(candidate) && isDirectMediaUrl(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return '';
+}
+
+function parseJsonPositiveInt(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0 && raw < 100_000) return raw;
+  if (typeof raw === 'string' && /^\d{1,5}$/.test(raw.trim())) {
+    const n = parseInt(raw.trim(), 10);
+    if (n > 0 && n < 100_000) return n;
+  }
+  return undefined;
+}
+
+function parseJsonLabelList(raw: unknown): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const entry of raw.slice(0, 12)) {
+      if (typeof entry === 'string') {
+        const cleaned = cleanText(entry, 40);
+        if (cleaned) out.push(cleaned);
+      } else if (entry && typeof entry === 'object') {
+        const o = entry as Record<string, unknown>;
+        const lbl = pickFirstString(o, ['value', 'name', 'title', 'label', 'id']);
+        if (lbl) out.push(cleanText(lbl, 40));
+      }
+    }
+    return out;
+  }
+  if (typeof raw === 'string') {
+    return parseKeywords(raw) || [];
+  }
+  return [];
+}
+
+function extractJsonDrmHints(obj: Record<string, unknown>, nestedObj?: Record<string, unknown>, baseUrl?: string): DrmConfig | undefined {
+  const sources = [obj, nestedObj].filter(Boolean) as Record<string, unknown>[];
+  const detected: string[] = [];
+  let licenseUrl: string | undefined;
+  for (const s of sources) {
+    const rawLic = pickFirstString(s, ['license_url', 'licenseUrl', 'widevine_url', 'widevineUrl', 'playready_url', 'drm_url', 'drmUrl']);
+    if (rawLic && /^https?:\/\//i.test(rawLic)) {
+      licenseUrl = licenseUrl || rawLic;
+    }
+    if (s.is_drm === true || s.isDrm === true || s.drm_protected === true || s.drmProtected === true) {
+      detected.push('DRM');
+    }
+    const drmStr = pickFirstString(s, ['drm_type', 'drmType', 'encryption']);
+    if (drmStr) detected.push(drmStr);
+  }
+  if (licenseUrl || detected.length > 0) {
+    const textHint = `${licenseUrl || ''} ${detected.join(' ')}`;
+    const parsedHint = extractDrmHintsFromText(textHint, baseUrl || licenseUrl || '');
+    return sanitizeDrmConfig({
+      ...parsedHint,
+      ...(licenseUrl ? { licenseUrl } : {}),
+      ...(detected.length > 0 ? { detectedSystems: Array.from(new Set([...(parsedHint?.detectedSystems || []), ...detected])) } : {}),
+    });
+  }
+  return undefined;
+}
+
 /**
  * Walks arbitrary JSON data (e.g. __NEXT_DATA__, application/json) to discover streaming media objects
- * with matching title, preview image, description, duration, creator, quality, and upload date.
+ * AND (when includeCatalog is true) SPA OTT catalog cards with parent rail categories, thumbnails,
+ * episode/season info, genres, languages, and DRM/access hints.
  * NEVER executes JavaScript.
  */
-function extractStructuredJsonMedia(node: unknown, out: ExtractedMediaRaw[], depth = 0): void {
-  if (!node || depth > 10 || out.length >= 120) return;
+function extractStructuredJsonMedia(
+  node: unknown,
+  out: ExtractedMediaRaw[],
+  opts: StructuredJsonWalkOptions = {},
+  depth = 0,
+  contextCategory?: string
+): void {
+  if (!node || depth > 12 || out.length >= 160) return;
   if (Array.isArray(node)) {
     for (const item of node.slice(0, 80)) {
-      extractStructuredJsonMedia(item, out, depth + 1);
+      extractStructuredJsonMedia(item, out, opts, depth + 1, contextCategory);
     }
     return;
   }
   if (typeof node !== 'object') return;
   const obj = node as Record<string, unknown>;
 
-  const streamKeys = ['streamUrl', 'stream_url', 'videoUrl', 'video_url', 'hlsUrl', 'hls_url', 'm3u8', 'mpd', 'contentUrl', 'file', 'src', 'source', 'manifestUrl', 'playbackUrl', 'playback_url', 'url'];
-  let foundStream = '';
-  for (const k of streamKeys) {
-    const val = obj[k];
-    if (typeof val === 'string') {
-      const candidate = decodeHtmlEntities(val).trim();
-      if (/^(?:https?:\/\/|\/\/|\/)/i.test(candidate) && isDirectMediaUrl(candidate)) {
-        foundStream = candidate;
-        break;
+  let foundStream = findDirectStreamInObject(obj);
+  let nestedStreamObj: Record<string, unknown> | undefined;
+  if (!foundStream) {
+    for (const nk of JSON_NESTED_STREAM_KEYS) {
+      const sub = obj[nk];
+      if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+        const subObj = sub as Record<string, unknown>;
+        const subStream = findDirectStreamInObject(subObj);
+        if (subStream) {
+          foundStream = subStream;
+          nestedStreamObj = subObj;
+          break;
+        }
       }
+    }
+  } else {
+    const vd = obj.video_details ?? obj.videoDetails;
+    if (vd && typeof vd === 'object' && !Array.isArray(vd)) {
+      nestedStreamObj = vd as Record<string, unknown>;
     }
   }
 
+  const title = pickFirstString(obj, [
+    'title', 'name', 'videoTitle', 'original_title', 'originalTitle',
+    'asset_title', 'assetTitle', 'show_name', 'showName', 'display_name', 'displayName',
+  ]);
+  const description = pickFirstString(obj, [
+    'description', 'overview', 'synopsis', 'summary', 'short_desc', 'shortDesc', 'short_description',
+  ]);
+  const thumb = extractThumbnailValue(
+    obj.thumbnailUrl ??
+      obj.thumbnail ??
+      obj.poster ??
+      obj.posterUrl ??
+      obj.poster_url ??
+      obj.previewImage ??
+      obj.preview ??
+      obj.image ??
+      obj.image_url ??
+      obj.imageUrl ??
+      obj.cover ??
+      obj.cover_image ??
+      obj.coverImage ??
+      obj.list_image ??
+      obj.listImage ??
+      obj.app_cover ??
+      obj.appCover ??
+      obj.card_image ??
+      obj.cardImage ??
+      obj.banner_image ??
+      obj.bannerImage ??
+      obj.portrait_image ??
+      obj.portraitImage ??
+      obj.backdrop ??
+      obj.backdrop_url ??
+      obj.backdropUrl
+  );
+  const duration = parseDurationValue(
+    obj.duration ?? obj.durationSeconds ?? obj.length ?? obj.runtime ?? nestedStreamObj?.duration
+  );
+  const artistOrCreator = extractCreatorName(
+    obj.author ?? obj.creator ?? obj.channel ?? obj.channelName ?? obj.channel_name ?? obj.publisher ?? obj.uploader
+  );
+  const uploadDate = normalizeUploadDate(
+    obj.uploadDate ?? obj.datePublished ?? obj.publishedAt ?? obj.release_date ?? obj.releaseDate ?? obj.createdAt
+  );
+  const views = formatViewCount(obj.views ?? obj.viewCount ?? obj.views_count);
+  const qualityLabel =
+    typeof obj.quality === 'string'
+      ? cleanText(obj.quality, 24)
+      : typeof obj.label === 'string'
+      ? cleanText(obj.label, 24)
+      : undefined;
+
+  const mergedKeywords = Array.from(
+    new Set([
+      ...parseJsonLabelList(obj.keywords),
+      ...parseJsonLabelList(obj.tags),
+      ...parseJsonLabelList(obj.genres ?? obj.genre),
+      ...parseJsonLabelList(obj.audio_languages ?? obj.audioLanguages ?? obj.languages),
+    ])
+  ).slice(0, 12);
+  const businessType = pickFirstString(obj, ['business_type', 'businessType', 'billing_type', 'billingType', 'access_tier', 'accessTier']);
+  if (businessType && /^(?:free|avod)$/i.test(businessType) && !mergedKeywords.includes('FREE')) {
+    mergedKeywords.push('FREE');
+  }
+  const assetSubtype = pickFirstString(obj, ['asset_subtype', 'assetSubtype', 'asset_type_label', 'content_type']);
+  const explicitSiteCat =
+    pickFirstString(obj, ['rail_title', 'railTitle', 'section_title', 'sectionTitle', 'tray_title', 'trayTitle', 'bucket_title', 'category_name', 'categoryName']) ||
+    contextCategory;
+  const resolvedSiteCategory =
+    explicitSiteCat && !JSON_SKIP_RAIL_TITLES.test(explicitSiteCat)
+      ? cleanText(explicitSiteCat, 64)
+      : undefined;
+
+  const episodeNumber = parseJsonPositiveInt(obj.episode_number ?? obj.episodeNumber ?? obj.ep_no ?? obj.epNo);
+  const seasonNumber = parseJsonPositiveInt(obj.season_number ?? obj.seasonNumber);
+  const seriesTitleRaw = pickFirstString(obj, ['show_name', 'showName', 'series_title', 'seriesTitle', 'tvshow_name']);
+  const detailPathRaw = pickFirstString(obj, JSON_DETAIL_URL_KEYS);
+  const resolvedDetailUrl =
+    detailPathRaw && opts.baseUrl && !/\s/.test(detailPathRaw)
+      ? resolveSafeHttpUrl(detailPathRaw.startsWith('http') || detailPathRaw.startsWith('/') ? detailPathRaw : `/${detailPathRaw}`, opts.baseUrl)
+      : undefined;
+
+  const hasRailArray = JSON_RAIL_ARRAY_KEYS.some((k) => Array.isArray(obj[k]) && (obj[k] as unknown[]).length > 0);
+  const childContextCategory =
+    !foundStream && !resolvedDetailUrl && hasRailArray && title && title.length >= 2 && title.length <= 64 && !JSON_SKIP_RAIL_TITLES.test(title)
+      ? cleanText(title, 64)
+      : resolvedSiteCategory;
+
   if (foundStream) {
-    const title =
-      (typeof obj.title === 'string' && obj.title) ||
-      (typeof obj.name === 'string' && obj.name) ||
-      (typeof obj.videoTitle === 'string' && obj.videoTitle) ||
-      undefined;
-    const description =
-      (typeof obj.description === 'string' && obj.description) ||
-      (typeof obj.overview === 'string' && obj.overview) ||
-      (typeof obj.synopsis === 'string' && obj.synopsis) ||
-      (typeof obj.summary === 'string' && obj.summary) ||
-      undefined;
-    const thumb = extractThumbnailValue(
-      obj.thumbnailUrl ?? obj.thumbnail ?? obj.poster ?? obj.posterUrl ?? obj.previewImage ?? obj.preview ?? obj.image ?? obj.cover ?? obj.backdrop
-    );
-    const duration = parseDurationValue(obj.duration ?? obj.durationSeconds ?? obj.length ?? obj.runtime);
-    const artistOrCreator = extractCreatorName(obj.author ?? obj.creator ?? obj.channel ?? obj.channelName ?? obj.publisher ?? obj.uploader);
-    const uploadDate = normalizeUploadDate(obj.uploadDate ?? obj.datePublished ?? obj.publishedAt ?? obj.createdAt);
-    const views = formatViewCount(obj.views ?? obj.viewCount ?? obj.views_count);
-    const qualityLabel = typeof obj.quality === 'string' ? cleanText(obj.quality, 24) : typeof obj.label === 'string' ? cleanText(obj.label, 24) : undefined;
     const resolution =
-      resolutionFromDimensions(obj.width, obj.height) ||
+      resolutionFromDimensions(obj.width ?? nestedStreamObj?.width, obj.height ?? nestedStreamObj?.height) ||
       detectResolution(`${qualityLabel || ''} ${foundStream} ${title || ''}`);
-    const keywords = parseKeywords(obj.keywords ?? obj.tags ?? obj.genre);
     let previewVideoUrl: string | undefined;
     for (const pk of PREVIEW_VIDEO_JSON_KEYS) {
-      const pVal = obj[pk];
+      const pVal = obj[pk] ?? nestedStreamObj?.[pk];
       if (typeof pVal === 'string') {
         const cleanPrev = decodeHtmlEntities(pVal).trim();
         if (PREVIEW_VIDEO_EXT_RE.test(cleanPrev.split('#')[0]) && /^(?:https?:\/\/|\/\/|\/)/i.test(cleanPrev)) {
@@ -1827,6 +2058,17 @@ function extractStructuredJsonMedia(node: unknown, out: ExtractedMediaRaw[], dep
         }
       }
     }
+    const drm = extractJsonDrmHints(obj, nestedStreamObj, opts.baseUrl);
+    const derivedEp =
+      episodeNumber !== undefined && seriesTitleRaw
+        ? {
+            seriesKey: slugifyCategory(seriesTitleRaw),
+            seriesTitle: cleanText(seriesTitleRaw, 100),
+            seasonNumber,
+            episodeNumber,
+            episodeLabel: seasonNumber ? `S${seasonNumber} E${episodeNumber}` : `Ep ${episodeNumber}`,
+          }
+        : undefined;
 
     out.push({
       streamUrl: foundStream,
@@ -1842,14 +2084,65 @@ function extractStructuredJsonMedia(node: unknown, out: ExtractedMediaRaw[], dep
       uploadDate,
       views,
       qualityLabel,
-      keywords,
+      keywords: mergedKeywords.length > 0 ? mergedKeywords : undefined,
+      detailPageUrl: resolvedDetailUrl,
+      siteCategory: resolvedSiteCategory,
+      drm,
+      ...(derivedEp || (episodeNumber !== undefined ? { episodeNumber, seasonNumber } : {})),
       sourceKind: 'script',
     });
+  } else if (
+    opts.includeCatalog &&
+    !hasRailArray &&
+    title &&
+    title.length >= 2 &&
+    resolvedDetailUrl &&
+    (thumb ||
+      episodeNumber !== undefined ||
+      Boolean(duration) ||
+      Boolean(obj.video_details || obj.videoDetails) ||
+      (assetSubtype && JSON_ASSET_VIDEO_SUBTYPE_RE.test(assetSubtype)))
+  ) {
+    const isDetailCandidate =
+      OTT_DETAIL_PATH_RE.test(resolvedDetailUrl) ||
+      MEDIA_PAGE_HINT_RE.test(resolvedDetailUrl) ||
+      Boolean(assetSubtype && JSON_ASSET_VIDEO_SUBTYPE_RE.test(assetSubtype));
+    if (isDetailCandidate) {
+      const derivedEp =
+        episodeNumber !== undefined && seriesTitleRaw
+          ? {
+              seriesKey: slugifyCategory(seriesTitleRaw),
+              seriesTitle: cleanText(seriesTitleRaw, 100),
+              seasonNumber,
+              episodeNumber,
+              episodeLabel: seasonNumber ? `S${seasonNumber} E${episodeNumber}` : `Ep ${episodeNumber}`,
+            }
+          : undefined;
+      out.push({
+        streamUrl: resolvedDetailUrl,
+        detailPageUrl: resolvedDetailUrl,
+        mediaType: 'video',
+        format: 'page',
+        title: cleanText(title, 160),
+        description: description ? cleanText(description, 400) : undefined,
+        thumbnail: thumb,
+        duration,
+        artistOrCreator,
+        uploadDate,
+        views,
+        keywords: mergedKeywords.length > 0 ? mergedKeywords : undefined,
+        siteCategory: resolvedSiteCategory,
+        drm: extractJsonDrmHints(obj, nestedStreamObj, opts.baseUrl),
+        ...(derivedEp || (episodeNumber !== undefined ? { episodeNumber, seasonNumber } : {})),
+        sourceKind: 'catalog',
+      });
+    }
   }
 
-  for (const val of Object.values(obj).slice(0, 60)) {
+  for (const [key, val] of Object.entries(obj).slice(0, 60)) {
+    if (foundStream && JSON_NESTED_STREAM_KEYS.includes(key)) continue;
     if (val && typeof val === 'object') {
-      extractStructuredJsonMedia(val, out, depth + 1);
+      extractStructuredJsonMedia(val, out, opts, depth + 1, childContextCategory);
     }
   }
 }
@@ -1857,10 +2150,13 @@ function extractStructuredJsonMedia(node: unknown, out: ExtractedMediaRaw[], dep
 /**
  * Safely scans raw <script> / inline JSON text for escaped direct HTTP(S) media URLs
  * AND nearby metadata (title, poster/thumbnail, description, duration, creator, quality)
- * from JWPlayer, Plyr, Video.js, HLS.js, Next.js __NEXT_DATA__, and WordPress embeds.
+ * from JWPlayer, Plyr, Video.js, HLS.js, Next.js __NEXT_DATA__, Nuxt, and WordPress embeds.
  * NEVER executes JavaScript.
  */
-function extractEmbeddedScriptMedia(rawHtml: string): ExtractedMediaRaw[] {
+function extractEmbeddedScriptMedia(
+  rawHtml: string,
+  opts: StructuredJsonWalkOptions = {}
+): ExtractedMediaRaw[] {
   const results: ExtractedMediaRaw[] = [];
   if (!rawHtml || typeof rawHtml !== 'string') return results;
 
@@ -1871,19 +2167,26 @@ function extractEmbeddedScriptMedia(rawHtml: string): ExtractedMediaRaw[] {
   // Matches https://..., //cdn..., or quoted /path/to/file ending in a media extension, optionally with query params
   const urlRe = /(?:https?:)?\/\/[^\s"'<>\\`]+?\.(?:mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|avi|flv|mp3|m4a|wav|aac|flac|opus)(?:\?[^\s"'<>\\`]*)?|["'](\/[^"'\s<>\\`]+?\.(?:mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|avi|flv|mp3|m4a|wav|aac|flac|opus)(?:\?[^"'\s<>\\`]*)?)["']/gi;
 
-  while ((sMatch = scriptRe.exec(rawHtml)) !== null && scriptsChecked < 35 && results.length < 120) {
+  while ((sMatch = scriptRe.exec(rawHtml)) !== null && scriptsChecked < 35 && results.length < 160) {
     scriptsChecked++;
     const attrs = sMatch[1] || '';
     if (/application\/ld\+json/i.test(attrs)) continue; // Already parsed structurally
     const rawBody = sMatch[2];
-    if (!rawBody || rawBody.length > 500_000) continue;
+    if (!rawBody) continue;
+
+    const isJsonScript =
+      /type\s*=\s*["']?application\/json["']?/i.test(attrs) ||
+      /id\s*=\s*["']?__NEXT_DATA__["']?/i.test(attrs);
+    const maxLen = isJsonScript ? 1_500_000 : 500_000;
+    if (rawBody.length > maxLen) continue;
 
     // Fast path: strict JSON.parse for <script type="application/json"> (e.g. Next.js __NEXT_DATA__, Nuxt state)
-    if (/type\s*=\s*["']?application\/json["']?/i.test(attrs) || /id\s*=\s*["']?__NEXT_DATA__["']?/i.test(attrs)) {
+    if (isJsonScript) {
       try {
         const parsed = JSON.parse(rawBody.trim());
-        extractStructuredJsonMedia(parsed, results);
-        if (results.length > 0) continue;
+        const beforeCount = results.length;
+        extractStructuredJsonMedia(parsed, results, opts);
+        if (results.length > beforeCount) continue;
       } catch {
         // Fall through to regex scan
       }
@@ -2308,7 +2611,7 @@ export function extractMediaFromHtml(
   // Parse safe JSON-LD metadata, escaped inline script/JSON media URLs, and iframe player links as PLAIN URL DATA
   // BEFORE sanitizeHtml() strips <script> and <iframe> tags (zero JS execution, zero iframe rendering).
   const jsonLdItems = extractJsonLdMedia(html);
-  const scriptMediaItems = extractEmbeddedScriptMedia(html);
+  const scriptMediaItems = extractEmbeddedScriptMedia(html, { includeCatalog, baseUrl });
   const onlinePlayerItems = extractOnlinePlayerLinks(html, baseUrl);
 
   const sanitized = sanitizeHtml(html);
@@ -2489,16 +2792,19 @@ export function extractMediaFromHtml(
     addCandidate(mItem);
   }
 
-  // 1. Scan for <video> tags and nested <source>
-  const videoRegex = /<video\b([^>]*)>([\s\S]*?)<\/video>|<video\b([^>]*)\/?>/gi;
+  // 1. Scan for <video> and custom web-component players (<video-player>, <media-player>, <mux-player>, <bunny-player>) + nested <source>
+  const videoRegex = /<(?:video|video-player|media-player|mux-player|bunny-player)\b([^>]*)>([\s\S]*?)<\/(?:video|video-player|media-player|mux-player|bunny-player)>|<(?:video|video-player|media-player|mux-player|bunny-player)\b([^>]*)\/?>/gi;
   let videoMatch: RegExpExecArray | null;
   while ((videoMatch = videoRegex.exec(sanitized)) !== null) {
     const attrs = videoMatch[1] || videoMatch[3] || '';
     const inner = videoMatch[2] || '';
     const src =
+      extractAttr(attrs, 'content-src') ||
+      extractAttr(attrs, 'cast-src') ||
       extractAttr(attrs, 'src') ||
       extractAttr(attrs, 'data-src') ||
       extractAttr(attrs, 'data-video-src') ||
+      extractAttr(attrs, 'data-hls-src') ||
       extractAttr(attrs, 'data-hls') ||
       extractAttr(attrs, 'data-m3u8') ||
       extractAttr(attrs, 'data-manifest') ||
@@ -2717,8 +3023,8 @@ export function extractMediaFromHtml(
     }
   }
 
-  // 5. Scan lazy-loading data attributes pointing to direct media files
-  const dataAttrRe = /\bdata-(?:src|video|video-src|stream|hls|mp4|file|audio|media|url|download|download-url)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  // 5. Scan lazy-loading / web-component attributes pointing to direct media files
+  const dataAttrRe = /\b(?:content-src|cast-src|data-(?:src|video|video-src|stream|hls|hls-src|mp4|mp4-src|manifest|file|audio|media|url|download|download-url))\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
   let dMatch: RegExpExecArray | null;
   while ((dMatch = dataAttrRe.exec(sanitized)) !== null) {
     const candidate = decodeHtmlEntities(dMatch[1] || dMatch[2] || '');
@@ -2735,11 +3041,11 @@ export function extractMediaFromHtml(
     });
   }
 
-  // 6. Add direct media URLs extracted safely from inline scripts / JSON blobs (zero JS execution)
+  // 6. Add direct media URLs (and optional SPA catalog cards) extracted safely from inline scripts / JSON blobs (zero JS execution)
   for (const sItem of scriptMediaItems) {
     addCandidate({
       ...sItem,
-      thumbnail: sItem.thumbnail || ogImage,
+      thumbnail: sItem.sourceKind === 'catalog' ? sItem.thumbnail : (sItem.thumbnail || ogImage),
     });
   }
 
@@ -2789,15 +3095,7 @@ function buildCleanFetchUrl(resolvedUrl: string): string | null {
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
     u.hash = '';
     // Strip tracking params ONLY without altering trailing slash or remaining parameter order
-    const keysToDelete: string[] = [];
-    for (const key of u.searchParams.keys()) {
-      if (TRACKING_PARAMS.has(key.toLowerCase())) {
-        keysToDelete.push(key);
-      }
-    }
-    if (keysToDelete.length > 0) {
-      for (const k of keysToDelete) u.searchParams.delete(k);
-    }
+    stripTrackingQueryParams(u);
     return u.toString();
   } catch {
     return null;

@@ -304,3 +304,71 @@ test('nativeResolveMediaItem returns pageThumbnail and pageDescription even when
   assert.equal(resolved.pageDescription, 'Poster detail summary.');
 });
 
+test('nativeResolveMediaItem traverses cross-domain redirect & embed hops to attach direct MP4', async () => {
+  const mockClient: NativeHttpClient = {
+    async request(options): Promise<HttpResponse> {
+      if (options.method === 'HEAD') {
+        if (options.url.includes('final_clip.mp4')) {
+          return {
+            status: 200,
+            url: options.url,
+            headers: { 'Content-Type': 'video/mp4', 'Content-Length': '41943040' },
+            data: '',
+          };
+        }
+        return {
+          status: 200,
+          url: options.url,
+          headers: { 'Content-Type': 'text/html' },
+          data: '',
+        };
+      }
+
+      if (options.url === 'https://cinema.example.com/watch/redirected') {
+        return {
+          status: 200,
+          url: options.url,
+          headers: { 'Content-Type': 'text/html' },
+          data: `
+            <html>
+              <body>
+                <a href="https://popads.net/ad">Skip Pop</a>
+                <a href="https://gate.mirror-host.org/continue?id=42">Continue to Video</a>
+              </body>
+            </html>
+          `,
+        };
+      }
+
+      if (options.url === 'https://gate.mirror-host.org/continue?id=42') {
+        return {
+          status: 200,
+          url: options.url,
+          headers: { 'Content-Type': 'text/html' },
+          data: `
+            <html>
+              <head><meta http-equiv="refresh" content="2;url=https://edge.mirror-host.org/stream/final_clip.mp4" /></head>
+              <body><p>Redirecting...</p></body>
+            </html>
+          `,
+        };
+      }
+
+      return { status: 404, url: options.url, headers: {}, data: '' };
+    },
+  };
+
+  const resolved = await nativeResolveMediaItem(
+    { url: 'https://cinema.example.com/watch/redirected', mp4Only: true },
+    undefined,
+    mockClient
+  );
+
+  assert.equal(resolved.success, true);
+  assert.ok(resolved.bestItem);
+  assert.equal(resolved.bestItem.streamUrl, 'https://edge.mirror-host.org/stream/final_clip.mp4');
+  assert.equal(resolved.bestItem.playMode, 'direct');
+  assert.ok((resolved.hopsCount ?? 0) >= 2);
+});
+
+

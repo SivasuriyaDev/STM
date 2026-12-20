@@ -92,6 +92,33 @@ export function buildMediaProxyUrl(targetUrl: string, refererUrl?: string): stri
   return apiUrl(`/api/media-proxy?${params.toString()}`);
 }
 
+export function buildMediaProbeUrl(targetUrl: string, refererUrl?: string): string {
+  const params = new URLSearchParams({ url: targetUrl });
+  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    params.set('ref', refererUrl);
+  }
+  return apiUrl(`/api/media-probe?${params.toString()}`);
+}
+
+export function canUseMediaTranscode(): boolean {
+  return !isNativeAndroidApp() || Boolean(getApiBaseUrl());
+}
+
+export function buildMediaTranscodeUrl(
+  targetUrl: string,
+  refererUrl?: string,
+  startSeconds = 0
+): string {
+  const params = new URLSearchParams({ url: targetUrl });
+  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    params.set('ref', refererUrl);
+  }
+  if (Number.isFinite(startSeconds) && startSeconds > 0.5) {
+    params.set('start', String(Math.floor(startSeconds)));
+  }
+  return apiUrl(`/api/media-transcode?${params.toString()}`);
+}
+
 export function canUseDrmLicenseProxy(): boolean {
   return !isNativeAndroidApp() || Boolean(getApiBaseUrl());
 }
